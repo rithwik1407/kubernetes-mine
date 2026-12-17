@@ -1,0 +1,144 @@
+# The dashboard as a pod in the cluster (instead of `bash scripts/run_dashboard.sh` in WSL).
+# It runs on the node's own network (hostNetwork) because it captures the pod bridge (cni0)
+# with tcpdump and serves http://localhost:8000 plus the target apps' localhost ports, exactly
+# like the WSL setup. Deploy with: bash scripts/deploy_cluster.sh
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ids-system
+  labels: {kubernetes.io/metadata.name: ids-system}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: ids-dashboard, namespace: ids-system}
+---
+# --- the same least-privilege permissions as the ids-controller identity (deploy/rbac) ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: ids-dashboard-deception, namespace: ids-deception}
+subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ids-deception-manager}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: ids-dashboard-traffic, namespace: ids-traffic}
+subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ids-traffic-manager}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: ids-dashboard-viewer, namespace: target-apps}
+subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ids-viewer}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: ids-dashboard-cluster-viewer}
+subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ids-cluster-viewer}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: ids-dashboard-allowlist, namespace: default}
+subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ids-allowlist-reader}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: ids-dashboard-allowlist, namespace: kube-system}
+subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ids-allowlist-reader}
+---
+# --- what the WSL setup did with your admin kubeconfig, limited to the three lab namespaces:
+# update the generator script (kubectl apply -k deploy/traffic-lab), deploy the target apps
+# (Start target apps) and open their localhost port-forwards.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: ids-dashboard-operator}
+rules:
+  - {apiGroups: [""], resources: ["configmaps", "services", "pods"], verbs: ["get", "list", "watch", "create", "patch", "update"]}
+  - {apiGroups: [""], resources: ["pods/portforward"], verbs: ["create", "get"]}
+  - {apiGroups: ["apps"], resources: ["deployments"], verbs: ["get", "list", "watch", "create", "patch", "update"]}
+  - {apiGroups: ["networking.k8s.io"], resources: ["networkpolicies"], verbs: ["get", "list", "create", "patch", "update"]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: ids-dashboard-operator, namespace: ids-traffic}
+subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ids-dashboard-operator}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: ids-dashboard-operator, namespace: target-apps}
+subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ids-dashboard-operator}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: ids-dashboard-operator, namespace: ids-deception}
+subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ids-dashboard-operator}
+---
+# kubectl apply of the lab manifests also applies their Namespace objects
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: ids-dashboard-namespaces}
+rules:
+  - {apiGroups: [""], resources: ["namespaces"], verbs: ["get", "list", "create", "patch"]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: ids-dashboard-namespaces}
+subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ids-dashboard-namespaces}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ids-dashboard
+  namespace: ids-system
+  labels: {app: ids-dashboard}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}          # one capture service per node: never two at once
+  selector: {matchLabels: {app: ids-dashboard}}
+  template:
+    metadata: {labels: {app: ids-dashboard}}
+    spec:
+      serviceAccountName: ids-dashboard
+      hostNetwork: true               # capture on cni0; serve localhost:8000 and the apps' ports
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: dashboard
+          image: ghcr.io/rithwik1407/kubernetes-mine-dashboard:latest
+          imagePullPolicy: Always
+          env:
+            - {name: HOST, value: "127.0.0.1"}    # set 0.0.0.0 to reach it from other machines
+            - {name: PORT, value: "8000"}
+            - {name: STATE, value: /state}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_RAW", "NET_ADMIN", "CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "KILL"]
+          volumeMounts:
+            - {name: state, mountPath: /state}
+          startupProbe:
+            httpGet: {host: 127.0.0.1, path: /api/features, port: 8000}
+            periodSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {host: 127.0.0.1, path: /api/features, port: 8000}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {host: 127.0.0.1, path: /api/features, port: 8000}
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests: {cpu: 200m, memory: 512Mi}
+            limits: {memory: 3Gi}
+      volumes:
+        - name: state
+          hostPath: {path: /var/lib/kubernetes-mine, type: DirectoryOrCreate}
