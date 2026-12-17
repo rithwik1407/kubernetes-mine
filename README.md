@@ -19,7 +19,7 @@ Full audit results: **[docs/verification-report.md](docs/verification-report.md)
 - **Attack lab**: pick attacks, targets and how many minutes to run; a countdown follows the
   run, with the detection rate per job and when each attacker was diverted to a decoy.
 - **Detections**, **Deception** (engagements with replay), **Window**, **Cluster** (open each
-  app), **Model**, **System**. The previous detailed console is at `/classic`.
+  app), **Model**, **System**.
 
 ## Run it
 
@@ -27,7 +27,7 @@ Full audit results: **[docs/verification-report.md](docs/verification-report.md)
 GitHub Actions, so the machine needs only K3s (no Docker, no Python setup):
 
 ```bash
-bash scripts/deploy_cluster.sh        # deploy or update; then open http://localhost:8000
+bash scripts/deploy_cluster.sh        # once; then open http://localhost:8000 (it updates itself)
 kubectl -n ids-system logs deploy/ids-dashboard -f
 ```
 
@@ -45,7 +45,7 @@ models/
   cic-ids2017-lab/       + verified lab benign traffic (used by the live pipeline)
 dashboard/
   app.py                 FastAPI app: CSV scorer + live endpoints (live_api.py)
-  static/app.html, app.js  live dashboard (static/classic.html: previous console)
+  static/app.html, app.js  live dashboard
   stream_api.py          /api/stream (live snapshot) and /api/live/topology
   static/index.html      CSV scorer page (embedded in the dashboard)
 live/                    live pipeline: capture, CICFlowMeter, scoring, flow bursts,

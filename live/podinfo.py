@@ -86,8 +86,19 @@ def get(cfg: dict[str, Any] | None = None, refresh_s: float = 5) -> dict[str, di
         return _CACHE["value"]
 
 
+_MISS = {"at": 0.0}
+
+
 def lookup(ip: str | None, cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    return get(cfg).get(str(ip)) if ip else None
+    """The pod with this IP. A miss re-reads the cluster (at most every 2 s), so a pod that
+    started a moment ago (a new attack pod, possibly on a reused IP) is found at once."""
+    if not ip:
+        return None
+    hit = get(cfg).get(str(ip))
+    if hit is None and time.monotonic() - _MISS["at"] > 2:
+        _MISS["at"] = time.monotonic()
+        hit = get(cfg, refresh_s=0).get(str(ip))
+    return hit
 
 
 def reset_cache() -> None:

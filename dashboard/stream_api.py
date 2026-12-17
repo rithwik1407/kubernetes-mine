@@ -14,8 +14,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from live import queries
 from live.logging_setup import get_logger
@@ -85,13 +86,27 @@ def topology(cfg: dict[str, Any], engagements: list[dict[str, Any]] | None = Non
     return {"at": graph["at"], "nodes": list(nodes.values()), "edges": edges}
 
 
-def deception_lite(ctl, cfg: dict[str, Any]) -> dict[str, Any]:
-    d = ctl.engagement_details(12)
+def _run_of_pod(cfg: dict[str, Any]) -> dict[str, int]:
+    """Job name -> run number, so an engagement shows which run its attacker came from."""
+    from live import pipeline
+    from live import db
+    with db.connect(db.db_path(cfg)) as conn:
+        runs = pipeline._numbered(pipeline._runs(conn))
+    return {j["job"]: r.get("no") for r in runs for j in r.get("jobs") or []}
+
+
+def _eng_rows(engs: list[dict[str, Any]], cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    try:
+        job_run = _run_of_pod(cfg)
+    except Exception:  # noqa: BLE001
+        job_run = {}
     out = []
-    for e in d["engagements"]:
+    for e in engs:
         rd, tgt, att = e.get("redirect") or {}, e.get("target") or {}, e.get("attacker") or {}
         rows = e.get("decoy_rows") or []
-        out.append({"id": e["id"], "state": e["state"], "src_ip": e["src_ip"], "class": e["attack_class"],
+        pod = att.get("pod") or rd.get("pod") or ""
+        run_no = next((n for j, n in job_run.items() if pod.startswith(j + "-")), None)
+        out.append({"id": e["id"], "state": e["state"], "src_ip": e["src_ip"], "class": e["attack_class"], "run_no": run_no,
                     "attacker_pod": att.get("pod"), "target_pod": tgt.get("pod"),
                     "target": ((tgt.get("services") or [{}])[0]).get("name") or tgt.get("pod"),
                     "decoy": rd.get("decoy") or (e.get("decoys") or [None])[0],
@@ -100,6 +115,12 @@ def deception_lite(ctl, cfg: dict[str, Any]) -> dict[str, Any]:
                     "released_at": e.get("released_at"), "reason": e.get("reason"),
                     "decoy_flows": (e.get("traffic") or {}).get("decoy_flows", 0),
                     "target_flows_after": (e.get("traffic") or {}).get("target_flows_since_redirect", 0)})
+    return out
+
+
+def deception_lite(ctl, cfg: dict[str, Any]) -> dict[str, Any]:
+    d = ctl.engagement_details(12)
+    out = _eng_rows(d["engagements"], cfg)
     st = ctl.status()
     return {"enabled": bool(st.get("enabled")), "loop_running": bool(st.get("loop_running")),
             "decoys": [{"name": p["decoy"], "pod": p["pod"], "ip": p["ip"], "ready": p["ready"], "node": p["node"]}
@@ -107,16 +128,16 @@ def deception_lite(ctl, cfg: dict[str, Any]) -> dict[str, Any]:
             "engagements": out}
 
 
-def run_lite(cfg: dict[str, Any]) -> dict[str, Any] | None:
+def run_lite(cfg: dict[str, Any], run_id: str | None = None) -> dict[str, Any] | None:
     from live import pipeline
-    st = pipeline.run_status(None, cfg)
+    st = pipeline.run_status(run_id, cfg)
     run = st.get("run")
     if not run:
         return None
     minutes = None
     jobs = []
     for j in st.get("jobs") or []:
-        minutes = minutes or (j.get("params") or {}).get("minutes")
+        minutes = minutes or run.get("minutes") or (j.get("params") or {}).get("minutes")
         oc, br = j.get("outcome") or {}, j.get("breakdown") or {}
         v = j.get("verification") or (j.get("log_snapshot") or {}).get("verification") or {}
         jobs.append({"job": j["job"], "scenario": j["scenario"], "target": j.get("target_label"),
@@ -130,7 +151,7 @@ def run_lite(cfg: dict[str, Any]) -> dict[str, Any] | None:
     ends_at = None
     if minutes and traffic_start:
         ends_at = (datetime.fromisoformat(traffic_start) + timedelta(seconds=float(minutes) * 60)).isoformat()
-    return {"id": run["id"], "started_at": run["started_at"], "finished_at": run.get("finished_at"),
+    return {"id": run["id"], "no": run.get("no"), "started_at": run["started_at"], "finished_at": run.get("finished_at"),
             "minutes": minutes, "traffic_started_at": traffic_start, "traffic_ends_at": ends_at,
             "stages": st.get("stages"), "auto_stop": st.get("auto_stop"), "hint": st.get("hint"),
             "capture_running": st.get("capture_running"), "jobs": jobs}
@@ -228,6 +249,11 @@ _HUB: dict[str, Hub] = {}
 
 def init(cfg: dict[str, Any], controller: Callable[[], Any]) -> None:
     _HUB["hub"] = Hub(cfg, controller)
+    try:
+        from live import selfupdate
+        selfupdate.start_auto(cfg)
+    except Exception:  # noqa: BLE001
+        log.warning("self-update not started", exc_info=True)
 
 
 @router.get("/api/stream")
@@ -264,3 +290,69 @@ def live_topology():
     except Exception:  # noqa: BLE001
         pass
     return topology(hub.cfg, engs)
+
+
+@router.get("/api/pipeline/runs")
+def pipeline_runs(page: int = Query(1, ge=1, le=1000), size: int = Query(10, ge=1, le=50)):
+    """Past runs, newest first, one page at a time."""
+    from live import pipeline
+    return pipeline.run_history(page, size, _HUB["hub"].cfg)
+
+
+@router.get("/api/pipeline/run-summary")
+def pipeline_run_summary(run: str | None = Query(None, max_length=64, pattern=r"^[#A-Za-z0-9._-]+$")):
+    """One run (by number, e.g. 12, or id) in the same shape the stream uses for the current run."""
+    out = run_lite(_HUB["hub"].cfg, run)
+    if out is None or (run and str(out.get("no")) != run.lstrip("#") and out["id"] != run):
+        raise HTTPException(404, f"run {run} not found")
+    return out
+
+
+@router.get("/api/deception/history")
+def deception_history(page: int = Query(1, ge=1, le=1000), size: int = Query(8, ge=1, le=50),
+                      run: str | None = Query(None, max_length=64, pattern=r"^[#A-Za-z0-9._-]+$")):
+    """Every engagement (active and released), newest first, one page at a time. With `run`,
+    only the attackers of that run."""
+    hub = _HUB["hub"]
+    ctl = hub.controller()
+    since = until = None
+    if run:
+        from live import pipeline
+        r = pipeline.find_run(run, hub.cfg)
+        if r is None:
+            raise HTTPException(404, f"run {run} not found")
+        since = r["started_at"]
+        if r.get("finished_at"):
+            until = (datetime.fromisoformat(r["finished_at"]) + timedelta(seconds=60)).isoformat()
+    total = len(ctl.engagements(100000, 0, since, until))
+    engs = ctl.engagement_details(size, (page - 1) * size, since, until)["engagements"]   # only this page is counted
+    rows = _eng_rows(engs, hub.cfg)
+    if run:
+        rows = [e for e in rows if e["run_no"] in (None, r.get("no"))]
+    return {"page": page, "size": size, "total": total, "pages": max(1, -(-total // size)), "rows": rows}
+
+
+@router.get("/api/system/update")
+def system_update_status(refresh: bool = False):
+    """Is a newer dashboard image published? (inside the cluster only)"""
+    from live import selfupdate
+    return selfupdate.status(_HUB["hub"].cfg, refresh)
+
+
+class UpdateRequest(BaseModel):
+    auto: bool | None = None
+    apply: bool = False
+
+
+@router.post("/api/system/update")
+def system_update(req: UpdateRequest):
+    from live import selfupdate
+    cfg = _HUB["hub"].cfg
+    if req.auto is not None:
+        selfupdate.set_auto(req.auto, cfg)
+    if req.apply:
+        try:
+            return selfupdate.apply(cfg)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(409, str(e)[:300])
+    return selfupdate.status(cfg)

@@ -26,7 +26,7 @@ from live.trafficlab import TrafficLabError, check_ready, job_detail, launch, li
 log = get_logger(__name__)
 
 KV_KEY = "pipeline_runs"
-KEEP = 100                                # runs kept in the history (the detection matrix reads them; retraining also rebuilds older ones from scored flows)
+KEEP = 300                                # runs kept in the history (the detection matrix reads them; retraining also rebuilds older ones from scored flows)
 
 
 def _now() -> str:
@@ -76,7 +76,10 @@ def _runs(conn) -> list[dict[str, Any]]:
 
 def _save_run(run: dict[str, Any], cfg: dict[str, Any]) -> None:
     with _RUN_LOCK, db.connect(db.db_path(cfg)) as conn:
-        runs = [r for r in _runs(conn) if r["id"] != run["id"]]
+        runs = _numbered([r for r in _runs(conn) if r["id"] != run["id"]])   # older runs keep their numbers
+        if not run.get("no"):                # short run number shown in the dashboard (#12)
+            run["no"] = max([int(db.kv_get(conn, "pipeline_run_seq", "0") or 0)] + [r["no"] for r in runs]) + 1
+            db.kv_set(conn, "pipeline_run_seq", str(run["no"]))
         db.kv_set(conn, KV_KEY, json.dumps(([run] + runs)[:KEEP], default=str))
 
 
@@ -164,6 +167,7 @@ def run_scenarios(scenarios: list[str], targets: list[str] | None = None, count:
         raise TrafficLabError(errors[0]["error"] if errors else "nothing to launch")
     first = jobs[0]
     run = {"id": run_id, "started_at": started, "jobs": jobs, "launch_errors": errors,
+           "minutes": params.get("minutes"),
            "scenario": ", ".join(dict.fromkeys(j["scenario"] for j in jobs)),
            "target": ", ".join(dict.fromkeys(j["target_label"] or j["target"] for j in jobs)),
            "job": first["job"], "expect_class": first["expect_class"] if len(jobs) == 1 else "per job",
@@ -444,7 +448,9 @@ def run_status(run_id: str | None = None, cfg: dict[str, Any] | None = None) -> 
         runs = _runs(conn)
     if not runs:
         return {"run": None}
-    run = next((r for r in runs if r["id"] == run_id), runs[0]) if run_id else runs[0]
+    runs = _numbered(runs)
+    key = str(run_id or "").lstrip("#")
+    run = next((r for r in runs if r["id"] == key or str(r.get("no")) == key), runs[0]) if run_id else runs[0]
     if run.get("auto_stop", {}).get("state") in ("waiting for Jobs", "draining"):
         start_watcher(run["id"], cfg)       # resume after a backend restart
     t0 = run["started_at"]
@@ -573,3 +579,80 @@ def _hint(run, stages, svc) -> str:
         return "Waiting for the next capture window to close and be scored (window length is adaptive, 1–10 s)."
     return "Pipeline complete for this run." if stages[3]["state"] == "done" else \
         "Flows scored. This scenario is benign-like or below the burst threshold, so no alert was raised."
+
+
+def _numbered(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Runs saved before run numbers existed get one by start time (oldest = 1)."""
+    if all(r.get("no") for r in runs):
+        return runs
+    taken = {r["no"] for r in runs if r.get("no")}
+    n = 0
+    for r in sorted(runs, key=lambda r: r["started_at"]):
+        if not r.get("no"):
+            n += 1
+            while n in taken:
+                n += 1
+            r["no"] = n
+            taken.add(n)
+    return runs
+
+
+def find_run(key: str | int | None, cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """A run by id ("run-2026...") or number ("12" / "#12"); None = the latest."""
+    with db.connect(db.db_path(cfg)) as conn:
+        runs = _numbered(_runs(conn))
+    if not runs:
+        return None
+    if key in (None, ""):
+        return runs[0]
+    k = str(key).lstrip("#")
+    return next((r for r in runs if r["id"] == k or str(r.get("no")) == k), None)
+
+
+_HISTORY_CACHE: dict[tuple, dict[str, Any]] = {}
+
+
+def run_history(page: int = 1, size: int = 10, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """One page of past runs, newest first, with what each one achieved (from the database,
+    so it works after the Jobs are long gone)."""
+    cfg = cfg or load_config()
+    with db.connect(db.db_path(cfg)) as conn:
+        runs = _numbered(_runs(conn))
+        total = len(runs)
+        rows = []
+        for r in runs[(page - 1) * size: page * size]:
+            key = (r["id"], r.get("finished_at"), len(r.get("jobs") or []))
+            if key in _HISTORY_CACHE and r.get("finished_at"):      # a finished run no longer changes
+                rows.append({**_HISTORY_CACHE[key], "no": r.get("no")})
+                continue
+            until = (datetime.fromisoformat(r["finished_at"]) + timedelta(seconds=60)).isoformat() \
+                if r.get("finished_at") else None
+            jobs, flows, matched = [], 0, 0
+            for j in r.get("jobs") or []:
+                b = _breakdown(conn, j, r["started_at"], until) if j.get("pod_ip") else {}
+                if j.get("expect_class") not in (None, "BENIGN"):
+                    flows += b.get("flows") or 0
+                    matched += b.get("matched") or 0
+                jobs.append({"scenario": j["scenario"], "target": j.get("target_label") or j.get("target"),
+                             "expect": j.get("expect_class"), "answered": j.get("answered"),
+                             "flows": b.get("flows"), "accuracy": b.get("accuracy")})
+            engaged = 0
+            if _has(conn, "engagements"):     # attackers whose pod belongs to one of this run's Jobs
+                hi = until or "9999"
+                for j in r.get("jobs") or []:
+                    engaged += conn.execute(
+                        "SELECT COUNT(*) FROM engagements WHERE started_at >= ? AND started_at <= ? AND attacker LIKE ?",
+                        (r["started_at"], hi, f'%"pod": "{j["job"]}-%')).fetchone()[0]
+            st = (r.get("auto_stop") or {}).get("state")
+            rows.append({"id": r["id"], "no": r.get("no"), "started_at": r["started_at"], "finished_at": r.get("finished_at"),
+                         "minutes": r.get("minutes") or next((j.get("params", {}).get("minutes") for j in r.get("jobs") or []
+                                                              if (j.get("params") or {}).get("minutes")), None),
+                         "scenarios": list(dict.fromkeys(j["scenario"] for j in r.get("jobs") or [])),
+                         "targets": list(dict.fromkeys((j.get("target_label") or "?") for j in r.get("jobs") or [])),
+                         "jobs": jobs, "attack_flows": flows,
+                         "detection_rate": round(matched / flows, 4) if flows else None,
+                         "engagements": engaged, "finished": bool(r.get("finished_at")) or st in ("stopped", "done", "skipped", "off", "error"),
+                         "launch_errors": len(r.get("launch_errors") or [])})
+            if r.get("finished_at"):
+                _HISTORY_CACHE[key] = rows[-1]
+    return {"page": page, "size": size, "total": total, "pages": max(1, -(-total // size)), "rows": rows}

@@ -18,5 +18,10 @@ cfg["paths"]["local_model_dir"] = f"{state}/models/k8s-lab-local"
 open(f"{state}/live.yaml", "w").write(yaml.safe_dump(cfg, sort_keys=False))
 PY
 export IDS_CONFIG="$STATE/live.yaml"
+# a new image may carry a newer traffic generator / decoy server: apply them (no commands needed)
+if [ -n "$KUBERNETES_SERVICE_HOST" ]; then
+  kubectl apply -k "$APP/deploy/traffic-lab" >/dev/null 2>&1 || echo "note: could not update deploy/traffic-lab"
+  kubectl apply -k "$APP/deploy/deception" >/dev/null 2>&1 || echo "note: could not update deploy/deception"
+fi
 cd "$APP/dashboard"
 exec uvicorn app:app --host "${HOST:-127.0.0.1}" --port "${PORT:-8000}" --no-access-log

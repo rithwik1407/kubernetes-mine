@@ -347,13 +347,30 @@ class MapeKController:
                                                     "(reply traffic of a lab run), never acted on"})
                 continue
             eng = c.execute("SELECT * FROM engagements WHERE src_ip = ? AND state = 'active'", (src,)).fetchone()
+            cur_pod = (src_pod or {}).get("pod")
+            if eng and cur_pod:
+                # Pod IPs are reused: a new attack pod can get the IP of an attacker from the run
+                # before, whose engagement is still open. That engagement (and its redirect) belongs
+                # to the old pod, so close it and judge the new pod on its own.
+                old_pod = (json.loads(eng["attacker"] or "{}") or {}).get("pod")
+                if old_pod and old_pod != cur_pod:
+                    db.update_row(c, "engagements", eng["id"], state="released", released_at=iso(now))
+                    self._record(c, cycle_id, trigger="hysteresis", src_ip=src, attack_class=eng["attack_class"],
+                                 action="release", result="ok", assessment="n/a",
+                                 reason=f"engagement #{eng['id']} closed: {src} now belongs to pod {cur_pod}; "
+                                        f"its pod {old_pod} is gone (pod IP reused)", evidence={"engagement_id": eng["id"]})
+                    eng = None
             if a["actionable"]:
                 if eng:
                     db.update_row(c, "engagements", eng["id"], last_evidence_at=iso(now))
                     a = {**a, "engagement_id": eng["id"], "target_node": eng["node"],
                          "reason": a["reason"] + f"; source already engaged (#{eng['id']})"}
                 else:
-                    last = parse(c.execute("SELECT MAX(released_at) FROM engagements WHERE src_ip = ?", (src,)).fetchone()[0])
+                    prev = c.execute("SELECT released_at, attacker FROM engagements WHERE src_ip = ? AND released_at IS NOT NULL "
+                                     "ORDER BY released_at DESC LIMIT 1", (src,)).fetchone()
+                    last = parse(prev["released_at"]) if prev else None
+                    if last and cur_pod and (json.loads(prev["attacker"] or "{}") or {}).get("pod") not in (None, cur_pod):
+                        last = None             # released engagement was another pod with this IP
                     wait = float(hyst.get("reengage_cooldown_seconds", 120))
                     if last and (now - last).total_seconds() < wait:
                         a = {**a, "actionable": False, "assessment": "cooldown",
@@ -540,9 +557,12 @@ class MapeKController:
                          evidence={"engagement_id": e["id"]})
             out.setdefault("released", []).append(e["src_ip"])
 
-    def engagements(self, limit: int = 100) -> list[dict[str, Any]]:
+    def engagements(self, limit: int = 100, offset: int = 0, since: str | None = None,
+                    until: str | None = None) -> list[dict[str, Any]]:
         with self._conn() as c:
-            rows = [dict(r) for r in c.execute("SELECT * FROM engagements ORDER BY id DESC LIMIT ?", (int(limit),))]
+            rows = [dict(r) for r in c.execute(
+                "SELECT * FROM engagements WHERE started_at >= ? AND started_at <= ? ORDER BY id DESC LIMIT ? OFFSET ?",
+                (since or "", until or "9999", int(limit), int(offset)))]
         for r in rows:
             r["decoys"] = json.loads(r["decoys"] or "[]")
             r["redirect"] = json.loads(r["redirect"] or "{}")
@@ -550,10 +570,11 @@ class MapeKController:
             r["attacker"] = json.loads(r.get("attacker") or "null")
         return rows
 
-    def engagement_details(self, limit: int = 20) -> dict[str, Any]:
+    def engagement_details(self, limit: int = 20, offset: int = 0, since: str | None = None,
+                           until: str | None = None) -> dict[str, Any]:
         """Engagements with the attacker -> target -> decoy path and the traffic that reached
         the decoy, counted from captured flows (attacker <-> decoy pod IPs) and decoy logs."""
-        rows = self.engagements(limit)
+        rows = self.engagements(limit, offset, since, until)
         pods, pods_error = [], None
         mgr = self.manager
         if mgr is not None and hasattr(mgr, "decoy_pods"):
@@ -647,6 +668,12 @@ class MapeKController:
                         planned.add(name)
                     continue
             profiles = self._profiles_for(c, a)
+            # The cooldowns stop one source's decoy from flapping. They must not hold back an
+            # engaged attacker that has no decoy at all: a run that starts right after the
+            # previous run's decoy was removed then waited ~45 s before anything was diverted.
+            bare = bool(eid) and not any(n in decoys for n in json.loads(
+                (c.execute("SELECT decoys FROM engagements WHERE id = ?", (eid,)).fetchone() or {"decoys": "[]"})["decoys"] or "[]")) \
+                and not by_eng.get(eid)
             for profile in (profiles[:n_dec] if n_dec > 0 else profiles):
                 name = decoy_name(profile, a.get("target_node"))
                 act = {**a, "profile": profile, "name": name, "node": a.get("target_node")}
@@ -666,10 +693,10 @@ class MapeKController:
                 elif active_count >= self.d["max_active_decoys"]:
                     actions.append({**act, "action": "suppress_limit",
                                     "reason": a["reason"] + f"; max {self.d['max_active_decoys']} active decoys reached"})
-                elif last_deploy and (now - last_deploy).total_seconds() < self.d["cooldown_seconds"]:
+                elif not bare and last_deploy and (now - last_deploy).total_seconds() < self.d["cooldown_seconds"]:
                     actions.append({**act, "action": "suppress_cooldown",
                                     "reason": a["reason"] + f"; deployment cooldown {self.d['cooldown_seconds']}s"})
-                elif self._recently_removed(c, profile, now):
+                elif not bare and self._recently_removed(c, profile, now):
                     actions.append({**act, "action": "suppress_cooldown",
                                     "reason": a["reason"] + f"; {profile} removed < {self.d['redeploy_cooldown_seconds']}s ago"})
                 else:

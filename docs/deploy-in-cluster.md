@@ -23,7 +23,14 @@ The script:
 2. applies the lab (target apps if missing, traffic lab, deception, RBAC),
 3. deploys `deploy/dashboard` and waits until the pod is ready.
 
-Run it again after every `git pull`: it pulls the newest image.
+You only run this once. After that the dashboard updates itself: every push to GitHub
+builds a new image, and the pod checks for it every 10 minutes and installs it when no attack
+run is in progress. You can also do it by hand on the **System** page (**Update now**), or
+turn the automatic updates off there. New versions of the traffic generator and the decoy
+server are applied by the new pod when it starts.
+
+Run the script again only if `deploy/dashboard/dashboard.yaml` itself changed (new
+permissions, for example); the update notes will say so.
 
 ## First time only: make the image public
 

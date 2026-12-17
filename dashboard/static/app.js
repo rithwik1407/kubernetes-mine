@@ -106,31 +106,50 @@ function renderChrome(s) {
   if (dec) { const c = $("#decChip"); c.className = "chip " + (dec.enabled ? "decoy" : ""); const n = dec.decoys.length; c.lastElementChild.textContent = dec.enabled ? `Deception armed${n ? ` · ${n} decoy${n > 1 ? "s" : ""}` : ""}` : "Deception off"; }
   const live = runLive(run);
   const rc = $("#runChip"); rc.hidden = !live.active;
-  if (live.active) $("#runChipText").textContent = live.left != null && live.left > 0 ? `Attack running · ${mmss(live.left)} left` : live.phaseLabel;
+  if (live.active) $("#runChipText").textContent = (run.no ? `Run #${run.no} · ` : "") + (live.phase === "running" && live.left > 0 ? `${mmss(live.left)} left` : live.phaseLabel);
   const hot = (s.topology?.edges || []).some(e => e.malicious > 0 && e.rate > 0);
   $("#ovBadge").hidden = !hot || S.page === "overview";
 }
+const JOB_DONE = st => ["succeeded", "failed", "deleted", "unknown"].includes(st) || String(st || "").startsWith("deleted");
 function runLive(run) {
-  if (!run) return { active: false };
-  const states = run.jobs.map(j => j.state);
-  const jobsDone = states.length && states.every(x => ["succeeded", "failed", "deleted"].includes(x));
-  const drained = run.auto_stop && ["stopped", "done", "skipped", "off", "error"].includes(run.auto_stop.state);
-  const active = !(jobsDone && (drained || !run.capture_running)) && (Date.now() - new Date(run.started_at)) < 6 * 3600e3;
-  let left = null;
-  if (run.traffic_ends_at) left = (new Date(run.traffic_ends_at) - Date.now()) / 1000;
-  const starting = !run.traffic_started_at;
-  const phaseLabel = starting ? "Starting attack pods" : (!jobsDone ? "Finishing last requests" : "Scoring last windows");
-  return { active, left, starting, jobsDone, drained, phaseLabel };
+  if (!run) return { active: false, phase: "none" };
+  const now = Date.now(), started = new Date(run.started_at).getTime();
+  const jobsDone = run.jobs.length > 0 && run.jobs.every(j => JOB_DONE(j.state));
+  const ends = run.traffic_ends_at ? new Date(run.traffic_ends_at).getTime() : null;
+  const left = ends ? (ends - now) / 1000 : null;
+  const st = run.auto_stop?.state;
+  let phase;
+  if (!run.traffic_started_at && !jobsDone && now - started < 4 * 60e3) phase = "starting";
+  else if (!jobsDone && (ends ? left > -60 : now - started < 15 * 60e3)) phase = "running";
+  else if (["waiting for Jobs", "draining"].includes(st) && run.capture_running && now - (ends || started) < 3 * 60e3) phase = "finishing";
+  else phase = "done";
+  const phaseLabel = { starting: "Starting attack pods", running: "Attack running", finishing: "Scoring the last windows", done: "Completed" }[phase];
+  return { active: phase !== "done", phase, left, starting: phase === "starting", jobsDone, phaseLabel };
 }
 
+// ---- pager: "‹ 1 2 … 9 ›" under a list; onPage(n) is called with the new page
+function pagerHTML(page, pages, total, noun) {
+  if (pages <= 1) return total ? `<div class="pager"><span class="muted">${num(total)} ${esc(noun)}</span></div>` : "";
+  const nums = [...new Set([1, page - 1, page, page + 1, pages].filter(n => n >= 1 && n <= pages))].sort((a, b) => a - b);
+  let out = "", prev = 0;
+  for (const n of nums) { if (n - prev > 1) out += `<span class="muted">…</span>`; out += `<button class="pg ${n === page ? "on" : ""}" data-p="${n}" ${n === page ? 'aria-current="page"' : ""}>${n}</button>`; prev = n; }
+  return `<div class="pager"><span class="muted">${num(total)} ${esc(noun)}</span><span class="pgs"><button class="pg" data-p="${page - 1}" ${page <= 1 ? "disabled" : ""} aria-label="Previous page">‹</button>${out}<button class="pg" data-p="${page + 1}" ${page >= pages ? "disabled" : ""} aria-label="Next page">›</button></span></div>`;
+}
+function onPager(el, onPage) { el.addEventListener("click", e => { const b = e.target.closest("button[data-p]"); if (b && !b.disabled) onPage(+b.dataset.p); }); }
+const pageOf = (rows, page, size) => rows.slice((page - 1) * size, page * size);
+const pagesOf = (n, size) => Math.max(1, Math.ceil(n / size));
+
 // ---------------------------------------------------------------- router
-function show(page) {
+function show(target) {
+  let [page, arg] = String(target).split("/");
   if (!document.getElementById("p-" + page)) page = "overview";
+  if (page === "lab") LAB.view = arg ? arg.replace(/^#/, "") : null;
   S.page = page;
   $$(".page").forEach(p => p.classList.toggle("on", p.id === "p-" + page));
   $$("#nav button").forEach(b => b.classList.toggle("on", b.dataset.page === page));
   $("#title").textContent = document.getElementById("p-" + page).dataset.title;
-  if (location.hash !== "#" + page) history.replaceState(null, "", "#" + page);
+  const h = "#" + page + (page === "lab" && LAB.view ? "/" + LAB.view : "");
+  if (location.hash !== h) history.replaceState(null, "", h);
   for (const [n, p] of Object.entries(pages)) { if (n === page) p.enter?.(); else p.leave?.(); }
   if (S.snap && pages[page]?.live) pages[page].live(S.snap);
   window.scrollTo({ top: 0 });
@@ -285,56 +304,111 @@ const MapView = (() => {
 const APP_URLS = {};
 function openApp(key) { const u = APP_URLS[key]; if (u) window.open(u, "_blank", "noopener"); else toast(`${appName(key)} has no local address yet. Start the target apps on the Cluster page.`); }
 
-// ---- traffic chart (canvas, stacked areas, smooth transitions, hover readout)
-function areaChart(cv, tipEl) {
-  let series = [], shown = [], hoverI = null, anim = null;
-  function set(buckets) {
-    const next = buckets.map(b => ({ t: new Date(b.t).getTime(), benign: b.benign, mal: b.malicious, on: b.capture_on }));
-    const from = shown.length === next.length ? shown.map(x => ({ ...x })) : next.map(x => ({ ...x, benign: 0, mal: 0 }));
-    series = next; cancelAnimationFrame(anim);
-    const t0 = performance.now(), dur = REDUCED ? 1 : 700;
-    const step = t => { const k = Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - k, 3);
-      shown = next.map((n, i) => ({ ...n, benign: from[i].benign + (n.benign - from[i].benign) * e, mal: from[i].mal + (n.mal - from[i].mal) * e }));
-      draw(); if (k < 1) anim = requestAnimationFrame(step); };
-    anim = requestAnimationFrame(step);
+// ---- traffic chart: up to 3 hours kept, a time window you can move (two-finger swipe, drag)
+// and zoom (pinch / Ctrl + scroll); it follows live time until you move it.
+// Shared gesture handling for time charts: horizontal wheel or Shift+wheel pans, Ctrl+wheel
+// (a trackpad pinch) zooms, vertical wheel scrolls the page as usual, drag pans, dblclick resets.
+function timeGestures(cv, getView, setView, limits, onReset) {
+  const L = 44, R = 10;
+  const width = () => cv.getBoundingClientRect().width - L - R;
+  cv.addEventListener("wheel", e => {
+    const v = getView(); if (!v) return;
+    const span = v[1] - v[0];
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const r = cv.getBoundingClientRect(), f = Math.min(1, Math.max(0, (e.clientX - r.left - L) / width()));
+      const at = v[0] + f * span, k = Math.exp(e.deltaY * 0.01);
+      let ns = Math.min(limits().max, Math.max(limits().min, span * k));
+      setView([at - f * ns, at - f * ns + ns]);
+    } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) {
+      e.preventDefault();
+      const d = (e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX) / width() * span;
+      setView([v[0] + d, v[1] + d]);
+    }
+  }, { passive: false });
+  let drag = null;
+  cv.addEventListener("pointerdown", e => { if (e.pointerType === "touch") return; const v = getView(); if (!v) return; drag = { x: e.clientX, v: v.slice() }; cv.setPointerCapture(e.pointerId); cv.parentElement.classList.add("drag"); });
+  cv.addEventListener("pointermove", e => { if (!drag) return; const d = -(e.clientX - drag.x) / width() * (drag.v[1] - drag.v[0]); setView([drag.v[0] + d, drag.v[1] + d]); });
+  const end = () => { drag = null; cv.parentElement.classList.remove("drag"); };
+  cv.addEventListener("pointerup", end); cv.addEventListener("pointercancel", end);
+  // touch: one-finger horizontal swipe pans (vertical still scrolls the page)
+  let t0 = null;
+  cv.addEventListener("touchstart", e => { if (e.touches.length === 1) { const v = getView(); t0 = v && { x: e.touches[0].clientX, y: e.touches[0].clientY, v: v.slice(), on: false }; } }, { passive: true });
+  cv.addEventListener("touchmove", e => { if (!t0 || e.touches.length !== 1) return; const dx = e.touches[0].clientX - t0.x, dy = e.touches[0].clientY - t0.y;
+    if (!t0.on && Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) t0.on = true;
+    if (t0.on) { e.preventDefault(); const d = -dx / width() * (t0.v[1] - t0.v[0]); setView([t0.v[0] + d, t0.v[1] + d]); } }, { passive: false });
+  cv.addEventListener("touchend", () => { t0 = null; });
+  cv.addEventListener("dblclick", () => onReset());
+}
+function trafficChart(cv, tipEl) {
+  const M = { data: new window.Map(), follow: true, span: 10 * 60e3, end: Date.now(), hover: null, shown: new window.Map() };
+  function merge(buckets) {
+    for (const b of buckets) M.data.set(new Date(b.t).getTime(), { t: new Date(b.t).getTime(), benign: b.benign, mal: b.malicious, on: b.capture_on });
+    const cut = Date.now() - 3 * 3600e3; for (const k of M.data.keys()) if (k < cut) M.data.delete(k);
+    draw();
+  }
+  const view = () => { const e = M.follow ? Date.now() : M.end; return [e - M.span, e]; };
+  function setView(v) {
+    const now = Date.now(), oldest = Math.min(...M.data.keys(), now - M.span);
+    let [a, b] = v; const span = b - a;
+    if (b > now) { b = now; a = now - span; } if (a < oldest - 60e3) { a = oldest - 60e3; b = a + span; }
+    M.span = span; M.end = b; M.follow = now - b < 15e3;
+    $("#trafLive").hidden = M.follow; draw(); syncLabel();
+  }
+  function syncLabel() {
+    const v = view(), f = t => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    $("#trafSub").textContent = M.follow ? `Flows scored every 10 seconds, last ${Math.round(M.span / 60e3)} min, live` : `${f(v[0])} – ${f(v[1])}`;
+    $$("#trafRange button").forEach(b => b.classList.toggle("on", +b.dataset.m * 60e3 === Math.round(M.span / 60e3) * 60e3));
   }
   function draw() {
     const { ctx, w, h } = dpr(cv); ctx.clearRect(0, 0, w, h);
-    if (!shown.length) return;
-    const L = 40, R = 8, T = 10, B = 24, pw = w - L - R, ph = h - T - B;
-    const max = Math.max(5, ...shown.map(p => p.benign + p.mal)) * 1.12;
-    const X = i => L + (i / Math.max(1, shown.length - 1)) * pw, Y = v => T + ph - (v / max) * ph;
-    ctx.font = "500 11px Manrope"; ctx.fillStyle = COL.muted; ctx.strokeStyle = COL.line; ctx.lineWidth = 1;
-    for (let g = 0; g <= 3; g++) { const v = (max / 1.12) * g / 3, y = Y(v); ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(w - R, y); ctx.stroke(); ctx.textAlign = "right"; ctx.fillText(num(v), L - 8, y + 4); }
-    // capture-off shading
-    shown.forEach((p, i) => { if (!p.on) { ctx.fillStyle = "rgba(255,255,255,.025)"; ctx.fillRect(X(i) - pw / shown.length / 2, T, pw / shown.length, ph); } });
-    ctx.fillStyle = COL.muted; ctx.textAlign = "center"; [0, Math.floor(shown.length / 2), shown.length - 1].forEach(i => ctx.fillText(new Date(shown[i].t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), X(i), h - 6));
-    const smooth = (pts) => { ctx.moveTo(pts[0][0], pts[0][1]); for (let i = 1; i < pts.length; i++) { const [x0, y0] = pts[i - 1], [x1, y1] = pts[i], mx = (x0 + x1) / 2; ctx.bezierCurveTo(mx, y0, mx, y1, x1, y1); } };
+    const [a, b] = view(), pts = [...M.data.values()].filter(p => p.t >= a - 20e3 && p.t <= b + 20e3).sort((x, y) => x.t - y.t);
+    const L = 44, R = 10, T = 10, B = 24, pw = w - L - R, ph = h - T - B;
+    if (!pts.length) { ctx.fillStyle = COL.muted; ctx.font = "600 13px Manrope"; ctx.textAlign = "center"; ctx.fillText("No traffic in this time range", w / 2, h / 2); return; }
+    // values ease towards new numbers so live updates glide instead of jumping
+    for (const p of pts) { const s = M.shown.get(p.t) || { benign: 0, mal: 0 }; const k = REDUCED ? 1 : 0.25; s.benign += (p.benign - s.benign) * k; s.mal += (p.mal - s.mal) * k; M.shown.set(p.t, s); }
+    const val = p => M.shown.get(p.t);
+    const max = Math.max(5, ...pts.map(p => val(p).benign + val(p).mal)) * 1.12;
+    const X = t => L + ((t - a) / (b - a)) * pw, Y = v => T + ph - (v / max) * ph;
+    ctx.font = "500 11px Manrope"; ctx.strokeStyle = COL.line; ctx.lineWidth = 1;
+    for (let g = 0; g <= 3; g++) { const v = (max / 1.12) * g / 3, y = Y(v); ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(w - R, y); ctx.stroke(); ctx.fillStyle = COL.muted; ctx.textAlign = "right"; ctx.fillText(num(v), L - 8, y + 4); }
+    ctx.save(); ctx.beginPath(); ctx.rect(L, 0, pw, h); ctx.clip();
+    const bw = Math.max(1, (10e3 / (b - a)) * pw);
+    pts.forEach(p => { if (!p.on) { ctx.fillStyle = "rgba(255,255,255,.025)"; ctx.fillRect(X(p.t) - bw / 2, T, bw, ph); } });
+    const smooth = pp => { ctx.moveTo(pp[0][0], pp[0][1]); for (let i = 1; i < pp.length; i++) { const [x0, y0] = pp[i - 1], [x1, y1] = pp[i], mx = (x0 + x1) / 2; ctx.bezierCurveTo(mx, y0, mx, y1, x1, y1); } };
     const layer = (top, bottom, col) => {
-      const pts = shown.map((p, i) => [X(i), Y(top(p))]), base = shown.map((p, i) => [X(i), Y(bottom(p))]).reverse();
+      const tp = pts.map(p => [X(p.t), Y(top(val(p)))]), bt = pts.map(p => [X(p.t), Y(bottom(val(p)))]).reverse();
       const g = ctx.createLinearGradient(0, T, 0, T + ph); g.addColorStop(0, col + "AA"); g.addColorStop(1, col + "10");
-      ctx.beginPath(); smooth(pts); ctx.lineTo(base[0][0], base[0][1]); for (let i = 1; i < base.length; i++) ctx.lineTo(base[i][0], base[i][1]); ctx.closePath(); ctx.fillStyle = g; ctx.fill();
-      ctx.beginPath(); smooth(pts); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.stroke();
+      ctx.beginPath(); smooth(tp); for (const [x, y] of bt) ctx.lineTo(x, y); ctx.closePath(); ctx.fillStyle = g; ctx.fill();
+      ctx.beginPath(); smooth(tp); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.stroke();
     };
     layer(p => p.benign + p.mal, p => p.benign, COL.attack);
     layer(p => p.benign, () => 0, COL.calm);
-    if (hoverI != null && shown[hoverI]) {
-      const x = X(hoverI); ctx.strokeStyle = "rgba(228,232,241,.35)"; ctx.setLineDash([3, 4]); ctx.beginPath(); ctx.moveTo(x, T); ctx.lineTo(x, T + ph); ctx.stroke(); ctx.setLineDash([]);
-      const p = shown[hoverI]; [[p.benign, COL.calm], [p.benign + p.mal, COL.attack]].forEach(([v, c]) => { ctx.beginPath(); ctx.arc(x, Y(v), 4, 0, 7); ctx.fillStyle = c; ctx.fill(); });
-    }
+    if (M.hover != null) { const p = pts.find(q => q.t === M.hover); if (p) { const x = X(p.t); ctx.strokeStyle = "rgba(228,232,241,.35)"; ctx.setLineDash([3, 4]); ctx.beginPath(); ctx.moveTo(x, T); ctx.lineTo(x, T + ph); ctx.stroke(); ctx.setLineDash([]);
+      [[val(p).benign, COL.calm], [val(p).benign + val(p).mal, COL.attack]].forEach(([v, c]) => { ctx.beginPath(); ctx.arc(x, Y(v), 4, 0, 7); ctx.fillStyle = c; ctx.fill(); }); } }
+    ctx.restore();
+    ctx.fillStyle = COL.muted; ctx.textAlign = "center"; ctx.font = "500 11px Manrope";
+    const long = b - a > 30 * 60e3; [0, .5, 1].forEach(k => ctx.fillText(new Date(a + (b - a) * k).toLocaleTimeString([], long ? { hour: "2-digit", minute: "2-digit" } : { hour: "2-digit", minute: "2-digit", second: "2-digit" }), L + pw * k, h - 6));
   }
+  timeGestures(cv, view, setView, () => ({ min: 2 * 60e3, max: 3 * 3600e3 }), () => { M.follow = true; M.span = 10 * 60e3; $("#trafLive").hidden = true; draw(); syncLabel(); });
   cv.addEventListener("mousemove", ev => {
-    if (!series.length) return; const r = cv.getBoundingClientRect(), L = 40, pw = r.width - 48;
-    const i = Math.round(((ev.clientX - r.left - L) / pw) * (series.length - 1)); if (i < 0 || i >= series.length) { hoverI = null; tipEl.classList.remove("on"); draw(); return; }
-    hoverI = i; draw(); const p = series[i];
+    const r = cv.getBoundingClientRect(), [a, b] = view(), t = a + ((ev.clientX - r.left - 44) / (r.width - 54)) * (b - a);
+    let best = null; for (const k of M.data.keys()) if (k >= a && k <= b && (best == null || Math.abs(k - t) < Math.abs(best - t))) best = k;
+    if (best == null) { M.hover = null; tipEl.classList.remove("on"); draw(); return; }
+    M.hover = best; draw(); const p = M.data.get(best);
     tipEl.innerHTML = `<b>${new Date(p.t).toLocaleTimeString()}</b><br><span style="color:${COL.calm}">●</span> ${num(p.benign)} normal &nbsp;<span style="color:${COL.attack}">●</span> ${num(p.mal)} attack${p.on ? "" : "<br><span class='muted'>capture off</span>"}`;
-    const x = ev.clientX - r.left; tipEl.style.left = Math.min(r.width - 170, Math.max(0, x + 12)) + "px"; tipEl.classList.add("on");
+    tipEl.style.left = Math.min(r.width - 180, Math.max(0, ev.clientX - r.left + 12)) + "px"; tipEl.classList.add("on");
   });
-  cv.addEventListener("mouseleave", () => { hoverI = null; tipEl.classList.remove("on"); draw(); });
+  cv.addEventListener("mouseleave", () => { M.hover = null; tipEl.classList.remove("on"); draw(); });
+  $("#trafRange").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; const span = +b.dataset.m * 60e3; const [, end] = view(); setView([end - span, end]); });
+  $("#trafLive").addEventListener("click", () => { M.follow = true; $("#trafLive").hidden = true; draw(); syncLabel(); });
   new ResizeObserver(() => draw()).observe(cv.parentElement);
-  return { set };
+  // keep easing and keep the live edge moving
+  (function tick() { if (S.page === "overview") draw(); setTimeout(tick, REDUCED ? 2000 : 120); })();
+  syncLabel();
+  return { merge, async loadHistory() { try { merge((await api("/api/live/activity?minutes=180&bucket=10")).buckets); } catch { } } };
 }
-const traffic = areaChart($("#trafCv"), $("#trafTip"));
+const traffic = trafficChart($("#trafCv"), $("#trafTip"));
 
 const EV_ICON = {
   attack: '<svg viewBox="0 0 24 24"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>',
@@ -370,8 +444,11 @@ function threatLevel(s) {
   return { lvl, word, why, score };
 }
 
+const ovPoll = poller(() => traffic.loadHistory(), 60000);
 pages.overview = {
   always: false,
+  enter() { ovPoll.start(); },
+  leave() { ovPoll.stop(); },
   live(s) {
     if (s.topology) MapView.set(s.topology);
     const tl = threatLevel(s);
@@ -395,7 +472,7 @@ pages.overview = {
             return `<div style="display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:8px 0;border-bottom:1px solid var(--line)"><div style="font-weight:700;font-size:13px">${clsTag(e.class)} <span class="muted" style="font-weight:600">→ ${esc(appName(e.target))}</span></div>${e.state !== "active" ? `<span class="tag">Released</span>` : e.redirected_at ? `<span class="tag decoy">Diverted</span>` : `<span class="tag caution">Engaged</span>`}
               <div class="muted mono" style="font-size:11.5px">${esc(e.src_ip)} · ${t != null ? `diverted in ${t.toFixed(0)} s` : "waiting for decoy"}</div><span class="muted" style="font-size:11.5px">${num(e.decoy_flows)} decoy flows</span></div>`; }).join("");
     }
-    if (s.activity) traffic.set(s.activity.buckets);
+    if (s.activity) traffic.merge(s.activity.buckets);
     renderFeed(s.events);
     const by = (s.threats?.total?.by_class) || {}, tot = Object.values(by).reduce((a, b) => a + b, 0);
     const rows = Object.entries(by).sort((a, b) => b[1] - a[1]);
@@ -479,38 +556,79 @@ $("#launchBtn").addEventListener("click", e => busy(e.currentTarget, async () =>
   $$("#advGrid [data-p]").forEach(i => { if (i.value !== "") params[i.dataset.p] = i.tagName === "SELECT" ? i.value : Number(i.value); });
   try {
     const r = await api("/api/pipeline/run", { method: "POST", body: { scenarios: [...LAB.selS], targets: [...LAB.selT], params, auto_capture: true, auto_stop: $("#autoStop").checked } });
-    toast(`Launched ${r.jobs.length} job${r.jobs.length > 1 ? "s" : ""}: traffic for ${minutes} min`, "ok");
+
     if (r.launch_errors?.length) toast(r.launch_errors.map(x => x.error || x).join("; "), "bad");
-    loadJobs();
+    LAB.view = null; VIEW.run = null; history.replaceState(null, "", "#lab"); RUNS.page = 1; setTimeout(loadRuns, 800);
+    toast(`Run #${r.no ?? ""} launched: ${r.jobs.length} job${r.jobs.length > 1 ? "s" : ""}, traffic for ${minutes} min`, "ok");
   } catch (err) { $("#labErr").textContent = err.message; toast(err.message, "bad"); }
 }));
 
+// the run shown in "Current run": the latest from the stream, or one picked from the history
+const VIEW = { run: null, engs: [], at: 0 };
+async function loadViewRun() {
+  if (!LAB.view) return;
+  try {
+    VIEW.run = await api(`/api/pipeline/run-summary?run=${encodeURIComponent(LAB.view)}`);
+    VIEW.engs = (await api(`/api/deception/history?page=1&size=50&run=${encodeURIComponent(VIEW.run.no ?? LAB.view)}`)).rows;
+  } catch (e) { VIEW.run = null; toast(`Run ${LAB.view}: ${e.message}`, "bad"); LAB.view = null; history.replaceState(null, "", "#lab"); }
+  renderMission(S.snap);
+}
 function renderMission(s) {
-  const run = s.run, L = runLive(run), box = $("#mission");
-  if (!run) { box.innerHTML = `<div class="empty"><b>No run yet</b>Pick attacks and targets, then launch.</div>`; $("#runSub").textContent = ""; return; }
-  $("#runSub").textContent = `Started ${clock(run.started_at)}`;
-  const total = (run.minutes || 1) * 60, left = L.left, done = L.left != null && L.left <= 0;
-  const frac = L.starting ? 0 : Math.max(0, Math.min(1, 1 - (left ?? 0) / total));
+  const viewing = !!LAB.view;
+  const run = viewing ? VIEW.run : s.run, box = $("#mission");
+  $("#runAct").innerHTML = viewing ? `<button class="btn sm" id="backLatest">Back to the latest run</button>` : "";
+  if (!run) { $("#runTitle").textContent = "Current run"; box.innerHTML = viewing ? `<div class="loading">Loading…</div>` : `<div class="empty"><b>No run yet</b>Pick attacks and targets, then launch.</div>`; $("#runSub").textContent = ""; return; }
+  const L = runLive(run);
+  $("#runTitle").textContent = `Run #${run.no ?? "?"}`;
+  $("#runSub").innerHTML = `${L.active ? `<span class="tag caution">${esc(L.phaseLabel)}</span>` : `<span class="tag ok">Completed</span>`} &nbsp;started ${esc(new Date(run.started_at).toLocaleString())}`;
+  const total = (run.minutes || 1) * 60, left = L.left;
+  const frac = L.phase === "starting" ? 0 : L.phase === "running" ? Math.max(0, Math.min(1, 1 - (left ?? 0) / total)) : 1;
   const C = 2 * Math.PI * 58;
-  const label = L.starting ? `<b>${mmss(total)}</b><span>pods starting</span>` : !done ? `<b>${mmss(left)}</b><span>left</span>` : L.active ? `<b>0:00</b><span>scoring</span>` : `<b>Done</b><span>${esc(clock(run.finished_at || run.traffic_ends_at))}</span>`;
-  const ph = [["Pods started", !L.starting], ["Sending traffic", done || L.jobsDone], ["Last windows scored", !L.active], ["Capture stopped", run.auto_stop?.state === "stopped" || (!L.active && !run.capture_running)]];
+  const endT = run.finished_at || run.traffic_ends_at;
+  const label = L.phase === "starting" ? `<b>${mmss(total)}</b><span>pods starting</span>` : L.phase === "running" ? `<b>${mmss(Math.max(0, left ?? 0))}</b><span>left</span>`
+    : L.phase === "finishing" ? `<b>0:00</b><span>scoring</span>` : `<b>${mmss(total)}</b><span>completed</span>`;
+  const ph = [["Pods started", L.phase !== "starting"], ["Traffic sent for the full time", L.phase === "finishing" || L.phase === "done"],
+    ["Last windows scored", L.phase === "done"], ["Capture stopped", L.phase === "done"]];
   const nowIdx = ph.findIndex(p => !p[1]);
-  const engs = (s.deception?.engagements || []).filter(e => run.started_at && e.started_at >= run.started_at.slice(0, 19));
+  const engs = viewing ? VIEW.engs : (s.deception?.engagements || []).filter(e => e.run_no != null ? e.run_no === run.no : run.started_at && e.started_at >= run.started_at.slice(0, 19));
   const jobs = run.jobs.map(j => {
     const sc = SCEN[j.scenario]?.name || j.scenario, rate = j.accuracy;
-    const badge = j.state === "failed" ? `<span class="tag attack">Failed</span>` : j.state === "running" ? `<span class="tag caution">Running</span>` : j.state === "succeeded" ? `<span class="tag ok">Done</span>` : `<span class="tag">${esc(j.state || "pending")}</span>`;
-    return `<div class="job"><div><div class="nm">${esc(sc)} <span>→ ${esc(appName(j.target))}</span></div><div class="meta">${badge} ${num(j.answered)} requests answered${j.flows != null ? ` · ${num(j.flows)} flows scored` : ""}</div>${j.failure ? `<div class="err" style="margin-top:4px">${esc(j.failure)}</div>` : ""}</div>
+    const st = j.state || "";
+    const badge = st === "failed" ? `<span class="tag attack">Failed</span>` : st === "running" ? `<span class="tag caution">Running</span>` : st === "pending" ? `<span class="tag">Starting</span>`
+      : `<span class="tag ok">Done</span>`;
+    return `<div class="job"><div><div class="nm">${esc(sc)} <span>→ ${esc(appName(j.target))}</span></div><div class="meta">${badge} ${num(j.answered)} requests answered${j.flows != null ? ` · ${num(j.flows)} flows scored` : ""}</div>${j.failure ? `<div class="err" style="margin-top:4px">${esc(j.failure.summary || j.failure)}</div>` : ""}</div>
       <div class="meta">${j.expect === "BENIGN" ? "expected normal" : `expected ${clsTag(j.expect)}`}</div>
       <div class="rate">${rate != null ? pct(rate, 1) : "—"}<div class="minibar"><span style="width:${rate != null ? rate * 100 : 0}%;background:${rate == null ? COL.muted : rate > .9 ? COL.ok : rate > .6 ? COL.caution : COL.attack}"></span></div><span class="muted" style="font-size:11px;font-weight:600">detected</span></div></div>`;
   }).join("");
-  const dec = engs.length ? `<div class="dec-timeline">${engs.map(e => { const a = secs(run.traffic_started_at, e.started_at), r = secs(run.traffic_started_at, e.redirected_at);
-      return `<div class="dec-line">${clsTag(e.class)} <span class="muted">${esc(e.src_ip)}</span><span class="tag attack">detected +${a != null ? Math.max(0, a).toFixed(0) : "?"} s</span>${r != null ? `<span class="tag decoy">in decoy +${Math.max(0, r).toFixed(0)} s</span><span class="muted">${num(e.decoy_flows)} flows to the decoy</span>` : `<span class="tag">decoy starting</span>`}</div>`; }).join("")}</div>`
-    : `<div class="muted" style="font-size:12.5px">${s.deception?.enabled ? "No attacker engaged yet in this run." : "Deception is off, so attackers keep hitting the real apps."}</div>`;
+  const t0 = run.traffic_started_at || run.started_at;
+  const dec = engs.length ? `<div class="dec-timeline">${engs.map(e => { const a = secs(t0, e.started_at), r = secs(t0, e.redirected_at);
+      return `<div class="dec-line">${clsTag(e.class)} <span class="muted mono">${esc(e.src_ip)}</span><span class="tag attack">detected +${a != null ? Math.max(0, a).toFixed(0) : "?"} s</span>${r != null ? `<span class="tag decoy">in decoy +${Math.max(0, r).toFixed(0)} s</span><span class="muted">${num(e.decoy_flows)} flows to the decoy</span>` : `<span class="tag">no decoy</span>`}${e.state !== "active" ? `<span class="tag">released</span>` : ""}</div>`; }).join("")}</div>`
+    : `<div class="muted" style="font-size:12.5px">${L.active && s.deception?.enabled ? "No attacker engaged yet in this run." : L.active ? "Deception is off, so attackers keep hitting the real apps." : "No attacker of this run was engaged."}</div>`;
   box.innerHTML = `<div class="mission"><div class="clock"><div class="ring"><svg viewBox="0 0 132 132"><circle class="bg" cx="66" cy="66" r="58" fill="none" stroke-width="10"/><circle class="fg" cx="66" cy="66" r="58" fill="none" stroke-width="10" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - frac)}" style="stroke:${!L.active ? COL.ok : COL.attack}"/></svg><div class="lbl"><div>${label}</div></div></div>
-    <div class="phases">${ph.map((p, i) => `<div class="phase ${p[1] ? "done" : i === nowIdx ? "now" : ""}"><span class="o"></span>${esc(p[0])}</div>`).join("")}<div class="muted" style="font-size:12px;margin-top:2px">${esc(run.minutes ? `${run.minutes} min run · ${run.jobs.length} job${run.jobs.length > 1 ? "s" : ""}` : "")}</div></div></div>
+    <div class="phases">${ph.map((p, i) => `<div class="phase ${p[1] ? "done" : i === nowIdx ? "now" : ""}"><span class="o"></span>${esc(p[0])}</div>`).join("")}<div class="muted" style="font-size:12px;margin-top:2px">${esc(run.minutes ? `${run.minutes} min · ${run.jobs.length} job${run.jobs.length > 1 ? "s" : ""}` : `${run.jobs.length} job(s)`)}${!L.active && endT ? ` · finished ${esc(clock(endT))}` : ""}</div></div></div>
     <div><div class="section-label" style="margin-top:0">Jobs</div><div class="jobs">${jobs}</div></div>
     <div><div class="section-label" style="margin-top:0">Deception</div>${dec}</div></div>`;
 }
+document.addEventListener("click", e => { if (e.target.closest("#backLatest")) { LAB.view = null; VIEW.run = null; history.replaceState(null, "", "#lab"); renderMission(S.snap); loadRuns(); } });
+const RUNS = { page: 1 };
+async function loadRuns() {
+  try {
+    const d = await api(`/api/pipeline/runs?page=${RUNS.page}&size=10`);
+    const live = S.snap.run;
+    $("#runsT").innerHTML = `<thead><tr><th>Run</th><th>Started</th><th>Attacks</th><th>Targets</th><th class="num">Duration</th><th class="num">Detected</th><th class="num">Engaged</th><th>Status</th></tr></thead><tbody>${d.rows.map(r => {
+      const isLive = live && live.id === r.id && runLive(live).active;
+      return `<tr class="click ${String(LAB.view) === String(r.no) ? "sel" : ""}" data-run="${r.no}"><td><b>#${r.no}</b></td><td class="muted">${esc(new Date(r.started_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }))}</td>
+        <td>${esc(r.scenarios.map(x => SCEN[x]?.name || x).join(", "))}</td><td>${esc(r.targets.map(appName).join(", "))}</td><td class="num">${r.minutes ? `${r.minutes} min` : "—"}</td>
+        <td class="num">${r.detection_rate != null ? `<b style="color:${r.detection_rate > .9 ? "#6EDCA2" : r.detection_rate > .6 ? "#F6CD6B" : "#FF9090"}">${pct(r.detection_rate, 1)}</b>` : "—"}</td><td class="num">${num(r.engagements)}</td>
+        <td>${isLive ? `<span class="tag caution">Running</span>` : r.launch_errors && !r.jobs.length ? `<span class="tag attack">Failed</span>` : `<span class="tag ok">Completed</span>`}</td></tr>`; }).join("")
+      || `<tr><td colspan="8"><div class="empty"><b>No runs yet</b>Launched runs appear here with a number.</div></td></tr>`}</tbody>`;
+    $("#runsPager").innerHTML = pagerHTML(d.page, d.pages, d.total, d.total === 1 ? "run" : "runs");
+  } catch (e) { $("#runsT").innerHTML = `<tr><td class="err">${esc(e.message)}</td></tr>`; }
+}
+onPager($("#runsPager"), p => { RUNS.page = p; loadRuns(); });
+$("#runsT").addEventListener("click", e => { const tr = e.target.closest("tr[data-run]"); if (tr) openRun(tr.dataset.run); });
+$("#runFind").addEventListener("submit", e => { e.preventDefault(); const v = $("#runFindIn").value.trim().replace(/^#/, ""); if (v) openRun(v); });
+function openRun(no) { LAB.view = String(no); VIEW.run = null; history.replaceState(null, "", `#lab/${no}`); renderMission(S.snap); loadViewRun(); loadRuns(); $("#mission").scrollIntoView({ behavior: REDUCED ? "auto" : "smooth", block: "center" }); }
 async function loadHeat() {
   try {
     const d = await api("/api/trafficlab/detection-matrix");
@@ -533,33 +651,24 @@ $("#rtBtn").addEventListener("click", e => busy(e.currentTarget, async () => {
   try { await api("/api/model/retrain-lab", { method: "POST", body: {} }); toast("Retraining started. The new model goes live only if it detects better.", "ok"); loadRetrain(); }
   catch (err) { toast(err.message, "bad"); }
 }));
-async function loadJobs() {
-  try {
-    const jobs = await api("/api/trafficlab/jobs");
-    $("#jobsT").innerHTML = `<thead><tr><th>Attack</th><th>Target</th><th>State</th><th>Started</th></tr></thead><tbody>${jobs.slice(0, 40).map(j => {
-      const port = (j.target || "").split(":").pop(), byPort = { 1880: "nodered", 3000: "grafana", 8086: "influxdb" };
-      const t = (j.target || "").split(".")[0].split(":")[0]; const tk = Object.keys(APPS).find(k => t.includes(k)) || byPort[port] || t;
-      return `<tr><td>${esc(SCEN[j.scenario]?.name || j.scenario)}</td><td>${esc(appName(tk))}</td><td>${j.state === "succeeded" ? `<span class="tag ok">Done</span>` : j.state === "failed" ? `<span class="tag attack" title="${esc(j.failure || "")}">Failed</span>` : `<span class="tag caution">${esc(j.state)}</span>`}</td><td class="muted">${esc(ago(j.started))}</td></tr>`; }).join("")
-      || `<tr><td colspan="4" class="empty">No jobs yet</td></tr>`}</tbody>`;
-  } catch (e) { $("#jobsT").innerHTML = `<tr><td class="err">${esc(e.message)}</td></tr>`; }
-}
-const labPoll = poller(() => { loadHeat(); loadJobs(); loadRetrain(); }, 6000);
+const labPoll = poller(() => { loadHeat(); loadRuns(); loadRetrain(); if (LAB.view && VIEW.run && runLive(VIEW.run).active) loadViewRun(); }, 6000);
 pages.lab = {
-  enter() { if (!Object.keys(LAB.scenarios).length) loadLab(); labPoll.start(); },
+  enter() { if (!Object.keys(LAB.scenarios).length) loadLab(); labPoll.start(); if (LAB.view) loadViewRun(); },
   leave() { labPoll.stop(); },
   live(s) { renderMission(s); },
 };
 // the countdown needs a 1 s tick even when the stream is idle
-setInterval(() => { if (S.page === "lab" && S.snap.run) renderMission(S.snap); if (S.snap.run) renderChrome(S.snap); }, 1000);
+setInterval(() => { if (S.page === "lab" && (S.snap.run || VIEW.run)) renderMission(S.snap); if (S.snap.run) renderChrome(S.snap); }, 1000);
 
 // ================================================================ DETECTIONS
-const DET = { mal: "true", cls: "", seen: new Set(), first: true };
+const DET = { mal: "true", cls: "", seen: new Set(), first: true, page: 1, bpage: 1, bursts: [] };
 async function loadFlows() {
-  const q = new URLSearchParams({ session: "all", page: 1, page_size: 60 });
+  const q = new URLSearchParams({ session: "all", page: DET.page, page_size: 25 });
   if (DET.mal) q.set("malicious", DET.mal); if (DET.cls) q.set("predicted_class", DET.cls);
   try {
     const d = await api("/api/live/flows?" + q);
-    $("#flSub").textContent = `${num(d.total)} flows · newest first, updates live`;
+    $("#flSub").textContent = DET.page === 1 ? "Newest first, updates live" : `Page ${DET.page}: paused while you look at older flows`;
+    $("#flPager").innerHTML = pagerHTML(d.page || DET.page, d.pages || 1, d.total, "flows");
     const rows = d.rows || [];
     $("#flT").innerHTML = `<thead><tr><th>Time</th><th>Source</th><th>Destination</th><th>Class</th><th class="num">Confidence</th><th class="num">Packets</th><th>Pod</th></tr></thead><tbody>${rows.map(r => {
       const fresh = !DET.first && !DET.seen.has(r.id); DET.seen.add(r.id);
@@ -574,18 +683,23 @@ function renderClsChips(s) {
   const keys = Object.keys(by).filter(k => DET.mal === "false" ? k === "BENIGN" : DET.mal === "true" ? k !== "BENIGN" : true);
   $("#flCls").innerHTML = `<button class="fchip ${DET.cls ? "" : "on"}" data-c="">All classes</button>` + keys.map(k => `<button class="fchip ${DET.cls === k ? "on" : ""}" data-c="${esc(k)}">${clsTag(k)} <b>${num(by[k])}</b></button>`).join("");
 }
-$("#flCls").addEventListener("click", e => { const b = e.target.closest(".fchip"); if (!b) return; DET.cls = b.dataset.c; DET.first = true; renderClsChips(S.snap); loadFlows(); });
-$("#flMal").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; $$("#flMal button").forEach(x => x.classList.toggle("on", x === b)); DET.mal = b.dataset.v; DET.cls = ""; DET.first = true; renderClsChips(S.snap); loadFlows(); });
+onPager($("#flPager"), p => { DET.page = p; DET.first = true; loadFlows(); });
+$("#flCls").addEventListener("click", e => { const b = e.target.closest(".fchip"); if (!b) return; DET.cls = b.dataset.c; DET.first = true; DET.page = 1; renderClsChips(S.snap); loadFlows(); });
+$("#flMal").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; $$("#flMal button").forEach(x => x.classList.toggle("on", x === b)); DET.mal = b.dataset.v; DET.cls = ""; DET.first = true; DET.page = 1; renderClsChips(S.snap); loadFlows(); });
 async function loadBursts() {
   try {
-    const rows = await api("/api/live/bursts?limit=60");
+    if (DET.bpage === 1 || !DET.bursts.length) DET.bursts = await api("/api/live/bursts?limit=1000");
+    const rows = pageOf(DET.bursts, DET.bpage, 12);
+    $("#buPager").innerHTML = pagerHTML(DET.bpage, pagesOf(DET.bursts.length, 12), DET.bursts.length, "alerts");
     $("#buT").innerHTML = `<thead><tr><th>Time</th><th>Kind</th><th>Source</th><th>Destination</th><th class="num">Flows</th><th class="num">Rate</th><th>Model says</th></tr></thead><tbody>${rows.map(b => {
       let ml = ""; try { ml = Object.entries(JSON.parse(b.ml_classes || "{}")).map(([c, n]) => `${clsTag(c)} ${num(n)}`).join(" "); } catch { }
       return `<tr><td class="muted">${esc(clock(b.detected_at))}</td><td>${b.alert_type === "port_sweep" ? `<span class="tag caution">Port sweep</span>` : `<span class="tag caution">Flow burst</span>`}</td><td class="mono">${esc(b.src_ip)}</td><td class="mono">${esc(b.dst_ip)}${b.dst_port ? ":" + esc(b.dst_port) : ""}</td><td class="num">${num(b.flows)}</td><td class="num">${(b.rate_per_s || 0).toFixed(1)}/s</td><td>${ml || '<span class="muted">normal</span>'}</td></tr>`; }).join("")
       || `<tr><td colspan="7"><div class="empty">No behaviour alerts</div></td></tr>`}</tbody>`;
   } catch (e) { $("#buT").innerHTML = `<tr><td class="err">${esc(e.message)}</td></tr>`; }
 }
-const detPoll = poller(() => { loadFlows(); loadBursts(); }, 2500);
+onPager($("#buPager"), p => { DET.bpage = p; loadBursts(); });
+// older pages stay put; only the first page follows new data
+const detPoll = poller(() => { if (DET.page === 1) loadFlows(); if (DET.bpage === 1) loadBursts(); }, 2500);
 pages.detect = { enter() { DET.first = true; renderClsChips(S.snap); detPoll.start(); }, leave() { detPoll.stop(); }, live(s) { if (!$("#flCls").children.length) renderClsChips(s); } };
 
 // ================================================================ DECEPTION
@@ -612,6 +726,14 @@ function renderCmds(s) {
 }
 $("#cmdBox").addEventListener("click", e => { const b = e.target.closest("[data-copy]"); if (!b) return; navigator.clipboard?.writeText(b.dataset.copy).then(() => { b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 1200); }); });
 const arrow = cls => `<svg class="arr ${cls}" viewBox="0 0 26 14"><path d="M1 7h22M18 2l5 5-5 5"/></svg>`;
+const ENG = { page: 1, rows: [], total: 0, pages: 1 };
+async function loadEngs() {
+  try { const d = await api(`/api/deception/history?page=${ENG.page}&size=6`); Object.assign(ENG, { rows: d.rows, total: d.total, pages: d.pages }); }
+  catch (e) { $("#engs").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  renderEngs({ engagements: ENG.rows, enabled: S.snap.deception?.enabled });
+  $("#engPager").innerHTML = pagerHTML(ENG.page, ENG.pages, ENG.total, ENG.total === 1 ? "engagement" : "engagements");
+}
+onPager($("#engPager"), p => { ENG.page = p; loadEngs(); });
 function renderEngs(d) {
   const engs = d.engagements;
   if (!engs.length) { $("#engs").innerHTML = `<div class="empty" style="grid-column:1/-1"><b>No engagements yet</b>${d.enabled ? "Launch an attack: the controller deploys a decoy and diverts the attacker within seconds." : "Turn on automatic deception, then launch an attack."}</div>`; return; }
@@ -619,7 +741,7 @@ function renderEngs(d) {
     const ready = secs(e.started_at, e.decoy_ready_at), red = secs(e.started_at, e.redirected_at);
     const t = (v, l) => `<div><b>${v == null ? "—" : `+${Math.max(0, v).toFixed(1)} s`}</b><span>${l}</span></div>`;
     const det = `<div><b>${esc(clock(e.started_at))}</b><span>detected</span></div>`;
-    return `<div class="eng ${e.state === "active" ? "active" : ""}"><div class="hd">${clsTag(e.class)}<b>#${e.id}</b><span class="muted">${esc(ago(e.started_at))}</span>
+    return `<div class="eng ${e.state === "active" ? "active" : ""}"><div class="hd">${clsTag(e.class)}<b>#${e.id}</b>${e.run_no ? `<a href="#lab/${e.run_no}" class="tag" title="Open the run this attacker came from">run #${e.run_no}</a>` : ""}<span class="muted">${esc(ago(e.started_at))}</span>
         <span class="act">${e.state !== "active" ? `<span class="tag">Released</span>` : e.redirected_at ? `<span class="tag decoy">Diverted</span>` : `<span class="tag caution">Engaged</span>`}<button class="btn sm" data-replay="${e.id}">View flow</button></span></div>
       <div class="path"><div class="pn a"><b>${esc(e.attacker_pod || e.src_ip)}</b><span class="mono">${esc(e.src_ip)}</span></div>${arrow("x")}
         <div class="pn"><b>${esc(appName(e.target))}</b><span class="mono">${esc(e.target_pod || "")}</span></div>${arrow(e.redirected_at ? "v" : "x")}
@@ -628,14 +750,18 @@ function renderEngs(d) {
   }).join("");
 }
 $("#engs").addEventListener("click", e => { const b = e.target.closest("[data-replay]"); if (b) openReplay(+b.dataset.replay); });
+const NE = { page: 1 };
+onPager($("#nePager"), p => { NE.page = p; loadNotEngaged(); });
 async function loadNotEngaged() {
   try {
-    const rows = await api("/api/deception/not-engaged?minutes=60");
-    $("#neT").innerHTML = `<thead><tr><th>Source</th><th>Class</th><th class="num">Flows</th><th>Why not</th></tr></thead><tbody>${rows.slice(0, 50).map(r => `<tr><td class="mono">${esc(r.src_ip)}</td><td>${clsTag(r.attack_class || r.class)}</td><td class="num">${num(r.max_flows)}</td><td class="t2" style="white-space:normal;min-width:260px;font-size:12.5px">${esc(r.category_label || r.reason || "")}</td></tr>`).join("")
+    const all = await api("/api/deception/not-engaged?minutes=60");
+    NE.page = Math.min(NE.page, pagesOf(all.length, 8)); const rows = pageOf(all, NE.page, 8);
+    $("#nePager").innerHTML = pagerHTML(NE.page, pagesOf(all.length, 8), all.length, "sources");
+    $("#neT").innerHTML = `<thead><tr><th>Source</th><th>Class</th><th class="num">Flows</th><th>Why not</th></tr></thead><tbody>${rows.map(r => `<tr><td class="mono">${esc(r.src_ip)}</td><td>${clsTag(r.attack_class || r.class)}</td><td class="num">${num(r.max_flows)}</td><td class="t2" style="white-space:normal;min-width:260px;font-size:12.5px">${esc(r.category_label || r.reason || "")}</td></tr>`).join("")
       || `<tr><td colspan="4"><div class="empty">Every detected attacker was engaged</div></td></tr>`}</tbody>`;
   } catch (e) { $("#neT").innerHTML = `<tr><td class="err">${esc(e.message)}</td></tr>`; }
 }
-const decPoll = poller(loadNotEngaged, 8000);
+const decPoll = poller(() => { loadNotEngaged(); if (ENG.page === 1) loadEngs(); }, 3000);
 pages.deception = {
   enter() { loadPolicy(); decPoll.start(); },
   leave() { decPoll.stop(); },
@@ -645,7 +771,6 @@ pages.deception = {
     $("#armState").textContent = d.enabled ? "Armed" : "Off"; $("#armState").style.color = d.enabled ? COL.decoy : COL.muted;
     const act = d.engagements.filter(e => e.state === "active").length;
     $("#armWhy").textContent = d.enabled ? (act ? `${act} attacker${act > 1 ? "s" : ""} in decoys right now` : "Watching every scored window") : "Detections are logged but attackers are not diverted";
-    renderEngs(d);
     $("#decoyPods").innerHTML = d.decoys.length ? `<div class="pods">${d.decoys.map(p => `<span class="pod ${p.ready ? "running" : "pending"}"><i></i><span class="mono">${esc(p.pod)}</span><span class="muted mono">${esc(p.ip || "")}</span></span>`).join("")}</div>`
       : `<div class="empty">No decoy pods. One is created per engaged attacker and removed 2 minutes after it goes quiet.</div>`;
     if (!$("#cmdBox").hidden) renderCmds(s);
@@ -727,22 +852,18 @@ function drawWin() {
 }
 (() => {
   const cv = $("#winCv"), tip = $("#winTip");
-  const span = () => { const p = WIN.hist; return p.length ? [p[0].t, Math.max(p[p.length - 1].t, p[0].t + 1000)] : [0, 1]; };
-  cv.addEventListener("wheel", e => { if (!WIN.hist.length) return; e.preventDefault(); const r = cv.getBoundingClientRect(), v = WIN.view || span(), L = 40, pw = r.width - 52;
-    const f = Math.min(1, Math.max(0, (e.clientX - r.left - L) / pw)), at = v[0] + f * (v[1] - v[0]), k = e.deltaY > 0 ? 1.2 : 1 / 1.2;
-    let a = at - (at - v[0]) * k, b = at + (v[1] - at) * k; const full = span(); if (b - a > full[1] - full[0]) { WIN.view = null; } else { if (b - a < 5000) return; WIN.view = [a, b]; } drawWin(); }, { passive: false });
-  cv.addEventListener("pointerdown", e => { WIN.drag = { x: e.clientX, v: (WIN.view || span()).slice() }; cv.setPointerCapture(e.pointerId); cv.parentElement.style.cursor = "grabbing"; });
-  cv.addEventListener("pointerup", () => { WIN.drag = null; cv.parentElement.style.cursor = "grab"; });
+  const span = () => { const p = WIN.hist; return p.length ? [p[0].t, Math.max(p[p.length - 1].t, p[0].t + 1000)] : null; };
+  timeGestures(cv, () => WIN.view || span(), v => { const f = span(); if (!f) return; const w = v[1] - v[0];
+      let a = Math.max(f[0] - w * .05, Math.min(v[0], f[1] - w * .95)); WIN.view = w >= f[1] - f[0] ? null : [a, a + w]; drawWin(); },
+    () => { const f = span(); return { min: 5000, max: f ? f[1] - f[0] : 1 }; }, () => { WIN.view = null; drawWin(); });
   cv.addEventListener("pointermove", e => {
-    const r = cv.getBoundingClientRect(), v = WIN.view || span(), pw = r.width - 52;
-    if (WIN.drag) { const dt = ((e.clientX - WIN.drag.x) / pw) * (WIN.drag.v[1] - WIN.drag.v[0]); WIN.view = [WIN.drag.v[0] - dt, WIN.drag.v[1] - dt]; drawWin(); return; }
-    if (!WIN.hist.length) return; const t = v[0] + ((e.clientX - r.left - 40) / pw) * (v[1] - v[0]);
+    if (!WIN.hist.length || e.buttons) return; const r = cv.getBoundingClientRect(), v = WIN.view || span(), pw = r.width - 52;
+    const t = v[0] + ((e.clientX - r.left - 40) / pw) * (v[1] - v[0]);
     let i = WIN.hist.findIndex(p => p.t > t) - 1; if (i < 0) i = t > v[0] ? WIN.hist.length - 1 : 0; WIN.hover = i; drawWin();
-    const p = WIN.hist[i]; tip.innerHTML = `<b>${p.v} s</b> · ${esc(new Date(p.t).toLocaleTimeString())}<br><span class="muted">${esc((p.reason || "").slice(0, 90))}</span>`;
+    const p = WIN.hist[i]; tip.innerHTML = `<b>${p.v} s</b> · ${esc(new Date(p.t).toLocaleTimeString())}<br><span class="muted">${esc((p.reason || "").replace(/win_\S+?\.pcap/g, "the last window").slice(0, 100))}</span>`;
     tip.style.left = Math.min(r.width - 260, Math.max(0, e.clientX - r.left + 12)) + "px"; tip.classList.add("on");
   });
   cv.addEventListener("pointerleave", () => { WIN.hover = null; tip.classList.remove("on"); drawWin(); });
-  cv.addEventListener("dblclick", () => { WIN.view = null; drawWin(); });
   new ResizeObserver(drawWin).observe(cv.parentElement);
 })();
 const winPoll = poller(loadWindow, 4000);
@@ -798,16 +919,39 @@ pages.model = { enter() { loadModel(); } };
 
 // ================================================================ SYSTEM
 let logLv = "";
+const LOGS = { page: 1, rows: [] };
+onPager($("#logPager"), p => { LOGS.page = p; loadLogs(); });
 async function loadLogs() {
   try {
-    const d = await api(`/api/system/logs?limit=200${logLv ? "&level=" + logLv : ""}`);
-    $("#logs").innerHTML = (d.records || []).map(r => `<div class="l"><span class="muted">${esc(String(r.ts).slice(11, 19))}</span><span class="lv-${esc(r.level)}">${esc(r.level)}</span><span class="m">${esc(r.component)} · ${esc(r.message)}</span></div>`).join("") || `<div class="empty">No log lines</div>`;
+    if (LOGS.page === 1 || !LOGS.rows.length) LOGS.rows = (await api(`/api/system/logs?limit=1000${logLv ? "&level=" + logLv : ""}`)).records || [];
+    $("#logPager").innerHTML = pagerHTML(LOGS.page, pagesOf(LOGS.rows.length, 40), LOGS.rows.length, "log lines");
+    $("#logs").innerHTML = pageOf(LOGS.rows, LOGS.page, 40).map(r => `<div class="l"><span class="muted">${esc(String(r.ts).slice(11, 19))}</span><span class="lv-${esc(r.level)}">${esc(r.level)}</span><span class="m">${esc(r.component)} · ${esc(r.message)}</span></div>`).join("") || `<div class="empty">No log lines</div>`;
   } catch (e) { $("#logs").innerHTML = `<div class="err">${esc(e.message)}</div>`; }
 }
-$("#logLv").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; $$("#logLv button").forEach(x => x.classList.toggle("on", x === b)); logLv = b.dataset.v; loadLogs(); });
-const sysPoll = poller(loadLogs, 5000);
+$("#logLv").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; $$("#logLv button").forEach(x => x.classList.toggle("on", x === b)); logLv = b.dataset.v; LOGS.page = 1; LOGS.rows = []; loadLogs(); });
+async function loadUpdate(refresh = false) {
+  let u; try { u = await api(`/api/system/update${refresh ? "?refresh=true" : ""}`); } catch (e) { $("#upBox").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  $("#upAutoWrap").hidden = !u.in_cluster; $("#upApply").hidden = !u.update_available || u.updating;
+  if (!u.in_cluster) { $("#upSub").textContent = "Running from a shell"; $("#upBox").innerHTML = `<div class="muted" style="font-size:13px">${esc(u.note)}</div>`; return; }
+  $("#upAuto").checked = !!u.auto;
+  const short = d => d ? d.replace("sha256:", "").slice(0, 12) : "—";
+  $("#upSub").innerHTML = u.updating ? `<span class="tag caution">Updating, the page reconnects in about a minute</span>` : u.update_available ? `<span class="tag decoy">A newer version is available</span>` : u.error ? `<span class="tag caution">Could not check</span>` : `<span class="tag ok">Up to date</span>`;
+  $("#upBox").innerHTML = `<dl class="app" style="background:none;border:0;padding:0"><dl class="kv" style="display:grid;grid-template-columns:auto 1fr;gap:4px 16px;font-size:12.5px;margin:0">
+    <dt class="muted">Image</dt><dd class="mono" style="margin:0">${esc(u.image || "—")}</dd>
+    <dt class="muted">Running</dt><dd class="mono" style="margin:0">${esc(short(u.digest))}</dd>
+    <dt class="muted">Newest published</dt><dd class="mono" style="margin:0">${esc(short(u.latest))}${u.checked_at ? ` <span class="muted">checked ${esc(ago(u.checked_at))}</span>` : ""}</dd>
+    <dt class="muted">Automatic</dt><dd style="margin:0">${u.auto ? "Installs new versions by itself when no attack run is in progress (checked every 10 minutes)" : "Off: use Update now"}</dd></dl></dl>
+    ${u.error ? `<div class="err" style="margin-top:8px">${esc(u.error)}</div>` : ""}`;
+}
+$("#upCheck").addEventListener("click", e => busy(e.currentTarget, () => loadUpdate(true)));
+$("#upApply").addEventListener("click", e => busy(e.currentTarget, async () => {
+  try { await api("/api/system/update", { method: "POST", body: { apply: true } }); toast("Updating: the dashboard restarts with the new version and reconnects by itself", "ok"); loadUpdate(); }
+  catch (err) { toast(err.message, "bad"); }
+}));
+$("#upAuto").addEventListener("change", async e => { try { await api("/api/system/update", { method: "POST", body: { auto: e.target.checked } }); loadUpdate(); } catch (err) { toast(err.message, "bad"); } });
+const sysPoll = poller(() => { if (LOGS.page === 1) loadLogs(); }, 5000);
 pages.system = {
-  enter() { sysPoll.start(); }, leave() { sysPoll.stop(); },
+  enter() { sysPoll.start(); loadUpdate(); }, leave() { sysPoll.stop(); },
   live(s) { const h = s.health; if (!h) return; $("#hcAt").textContent = `Overall ${h.status}`;
     $("#health").innerHTML = h.components.map(c => `<div class="hc2 ${esc(c.status)}"><i></i><div><b>${esc(c.component.replace(/_/g, " "))}</b><span>${esc(c.detail || "")}</span></div></div>`).join(""); },
 };

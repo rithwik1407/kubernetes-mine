@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS detections (
 CREATE INDEX IF NOT EXISTS idx_det_detected_at ON detections(detected_at);
 CREATE INDEX IF NOT EXISTS idx_det_malicious   ON detections(is_malicious);
 CREATE INDEX IF NOT EXISTS idx_det_capture     ON detections(capture_id);
+-- per-pod questions (a run's detection rate, an engagement's decoy traffic) filter by IP and time
+CREATE INDEX IF NOT EXISTS idx_det_src_time    ON detections(src_ip, detected_at);
+CREATE INDEX IF NOT EXISTS idx_det_dst_time    ON detections(dst_ip, detected_at);
 
 CREATE TABLE IF NOT EXISTS behavior_alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

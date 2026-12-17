@@ -25,6 +25,7 @@
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { margin: 0; min-height: 100%; }
 body { background: var(--ground); color: var(--text); font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; font-feature-settings: "tnum" 1; }
 button, input, select { font: inherit; color: inherit; }
@@ -151,7 +152,8 @@ input:focus, select:focus { outline: 2px solid var(--decoy); outline-offset: 0; 
 .stat .d { color: var(--muted); font-size: 11.5px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .chart-wrap { position: relative; height: 230px; }
-.chart-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.chart-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y; }
+.chart-wrap.pan canvas { cursor: grab; } .chart-wrap.pan.drag canvas { cursor: grabbing; }
 .chart-tip { position: absolute; top: 6px; pointer-events: none; background: rgba(12,17,27,.95); border: 1px solid var(--line-2); border-radius: 9px; padding: 7px 10px; font-size: 12px; opacity: 0; transition: opacity .1s; white-space: nowrap; z-index: 3; }
 .chart-tip.on { opacity: 1; }
 .keys { display: flex; gap: 14px; font-size: 12px; color: var(--text-2); }
@@ -315,6 +317,16 @@ details.adv summary { cursor: pointer; color: var(--text-2); font-size: 13px; fo
 .logs .l .m { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); max-height: 4.65em; overflow: hidden; }
 .lv-WARNING { color: var(--caution); } .lv-ERROR, .lv-CRITICAL { color: var(--attack); } .lv-INFO { color: var(--calm); }
 
+/* ---------- pager ---------- */
+.pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; font-size: 12.5px; flex-wrap: wrap; }
+.pgs { display: flex; gap: 4px; align-items: center; }
+.pg { min-width: 30px; height: 30px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text-2); font-weight: 650; font-size: 12.5px; cursor: pointer; }
+.pg:hover:not(:disabled) { background: var(--panel-3); color: var(--text); }
+.pg.on { background: var(--decoy-soft); border-color: var(--decoy); color: var(--text); }
+.pg:disabled { opacity: .4; cursor: default; }
+.table tr.click { cursor: pointer; } .table tr.click:hover td { background: rgba(167,139,250,.06); }
+.table tr.sel td { background: rgba(167,139,250,.1); }
+
 /* ---------- toasts & dialog ---------- */
 #toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 100; max-width: min(400px, calc(100vw - 36px)); }
 .toast { background: var(--panel-3); border: 1px solid var(--line-2); border-radius: 12px; padding: 11px 14px; font-size: 13px; box-shadow: 0 14px 34px rgba(0,0,0,.45); animation: toastin .25s ease-out; display: flex; gap: 10px; align-items: flex-start; }
@@ -367,7 +379,6 @@ dialog[open] { animation: pagein .22s ease-out; }
     <button data-page="model"><svg viewBox="0 0 24 24"><circle cx="5" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 6.8l3.2 4M7 17.2l3.2-4M13.8 11l3.4-4M13.8 13l3.4 4"/></svg>Model</button>
     <button data-page="system"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>System</button>
   </nav>
-  <div class="foot"><a href="/classic" title="Every table and setting in full detail">Classic<br>console</a></div>
 </aside>
 
 <div class="main">
@@ -405,9 +416,11 @@ dialog[open] { animation: pagein .22s ease-out; }
         </div>
       </div>
       <div class="panel s8">
-        <div class="ph"><h2>Traffic</h2><span class="sub">Flows scored every 10 seconds, last 10 minutes</span>
-          <div class="act keys"><span><i style="background:var(--calm)"></i>Normal</span><span><i style="background:var(--attack)"></i>Attack</span></div></div>
-        <div class="chart-wrap" id="trafWrap"><canvas id="trafCv"></canvas><div class="chart-tip" id="trafTip"></div></div>
+        <div class="ph"><h2>Traffic</h2><span class="sub" id="trafSub">Flows scored every 10 seconds</span>
+          <div class="act"><span class="keys"><span><i style="background:var(--calm)"></i>Normal</span><span><i style="background:var(--attack)"></i>Attack</span></span>
+            <div class="seg" id="trafRange"><button data-m="10" class="on">10m</button><button data-m="30">30m</button><button data-m="60">1h</button><button data-m="180">3h</button></div>
+            <button class="btn sm violet" id="trafLive" hidden>Back to live</button></div></div>
+        <div class="chart-wrap pan" id="trafWrap" title="Swipe sideways with two fingers or drag to move in time; pinch or Ctrl + scroll to zoom; double-click to go back to live"><canvas id="trafCv"></canvas><div class="chart-tip" id="trafTip"></div></div>
       </div>
       <div class="panel s4">
         <div class="ph"><h2>Latest events</h2></div>
@@ -440,17 +453,19 @@ dialog[open] { animation: pagein .22s ease-out; }
         </div>
       </div>
       <div class="panel s5">
-        <div class="ph"><h2>Current run</h2><span class="sub" id="runSub"></span></div>
+        <div class="ph"><h2 id="runTitle">Current run</h2><span class="sub" id="runSub"></span><div class="act" id="runAct"></div></div>
         <div id="mission"></div>
       </div>
-      <div class="panel s7">
+      <div class="panel s12">
         <div class="ph"><h2>Detection rate</h2><span class="sub">Share of each attack's flows the model caught, by target</span>
           <div class="act"><span class="sub" id="rtState"></span><button class="btn sm" id="rtBtn">Retrain on my runs</button></div></div>
         <div id="heat"></div>
       </div>
-      <div class="panel s5">
-        <div class="ph"><h2>Recent jobs</h2></div>
-        <div class="scroll" style="max-height:360px"><table class="table" id="jobsT"></table></div>
+      <div class="panel s12">
+        <div class="ph"><h2>Run history</h2><span class="sub">Every run with its number; open one to see how it went</span>
+          <div class="act"><form id="runFind" style="display:flex;gap:6px"><input type="text" id="runFindIn" placeholder="Run number" aria-label="Run number" style="width:120px" inputmode="numeric"><button class="btn sm">Open</button></form></div></div>
+        <div class="scroll" style="max-height:none"><table class="table" id="runsT"></table></div>
+        <div id="runsPager"></div>
       </div>
     </div>
   </section>
@@ -462,11 +477,11 @@ dialog[open] { animation: pagein .22s ease-out; }
         <div class="ph"><h2>Scored flows</h2><span class="sub" id="flSub">Newest first, updates live</span>
           <div class="act"><div class="seg" id="flMal"><button data-v="true" class="on">Attacks</button><button data-v="">All</button><button data-v="false">Normal</button></div></div></div>
         <div class="filters" id="flCls"></div>
-        <div class="scroll"><table class="table" id="flT"></table></div>
+        <div class="scroll" style="max-height:none"><table class="table" id="flT"></table></div><div id="flPager"></div>
       </div>
       <div class="panel s12">
         <div class="ph"><h2>Behaviour alerts</h2><span class="sub">Bursts of connections and port sweeps from one source</span></div>
-        <div class="scroll" style="max-height:340px"><table class="table" id="buT"></table></div>
+        <div class="scroll" style="max-height:none"><table class="table" id="buT"></table></div><div id="buPager"></div>
       </div>
     </div>
   </section>
@@ -488,14 +503,14 @@ dialog[open] { animation: pagein .22s ease-out; }
         <div id="cmdBox" hidden style="margin-top:14px"></div>
       </div>
       <div class="panel s12">
-        <div class="ph"><h2>Engagements</h2><span class="sub">Each attacker the controller caught and where its traffic went</span></div>
-        <div class="engs" id="engs"></div>
+        <div class="ph"><h2>Engagements</h2><span class="sub">Every attacker the controller caught, active and finished, newest first</span></div>
+        <div class="engs" id="engs"></div><div id="engPager"></div>
       </div>
       <div class="panel s6">
         <div class="ph"><h2>Decoy pods</h2></div><div id="decoyPods"></div>
       </div>
       <div class="panel s6">
-        <div class="ph"><h2>Detected, not engaged</h2><span class="sub">Last hour</span></div><div class="scroll" style="max-height:340px"><table class="table" id="neT"></table></div>
+        <div class="ph"><h2>Detected, not engaged</h2><span class="sub">Last hour</span></div><div class="scroll" style="max-height:none"><table class="table" id="neT"></table></div><div id="nePager"></div>
       </div>
     </div>
   </section>
@@ -508,8 +523,8 @@ dialog[open] { animation: pagein .22s ease-out; }
         <div class="t2" id="wWhy" style="margin-top:10px;font-size:13px"></div>
         <div class="stats" style="margin-top:16px"><div class="stat"><div class="k">Packet rate</div><div class="v" id="wPps">—</div></div><div class="stat"><div class="k">Changes</div><div class="v" id="wChg">—</div></div></div>
       </div>
-      <div class="panel s8"><div class="ph"><h2>Window size over time</h2><span class="sub">Scroll to zoom, drag to pan, double-click to reset</span></div>
-        <div class="chart-wrap" id="winWrap" style="height:270px;cursor:grab"><canvas id="winCv"></canvas><div class="chart-tip" id="winTip"></div></div></div>
+      <div class="panel s8"><div class="ph"><h2>Window size over time</h2><span class="sub">Swipe sideways or drag to move, pinch or Ctrl + scroll to zoom, double-click to reset</span></div>
+        <div class="chart-wrap pan" id="winWrap" style="height:270px"><canvas id="winCv"></canvas><div class="chart-tip" id="winTip"></div></div></div>
       <div class="panel s12"><div class="ph"><h2>How the size is chosen</h2><span class="sub">Checked in order after every window; the first match decides</span></div><div id="wRules"></div></div>
     </div>
   </section>
@@ -534,9 +549,12 @@ dialog[open] { animation: pagein .22s ease-out; }
   <!-- SYSTEM -->
   <section class="page" id="p-system" data-title="System">
     <div class="grid">
-      <div class="panel s12"><div class="ph"><h2>Components</h2><span class="sub" id="hcAt"></span><div class="act"><a class="btn sm" href="/classic">Open classic console</a></div></div><div class="health" id="health"></div></div>
+      <div class="panel s12"><div class="ph"><h2>Updates</h2><span class="sub" id="upSub"></span>
+        <div class="act"><label class="switch" id="upAutoWrap" hidden><input type="checkbox" id="upAuto"> Update automatically</label><button class="btn sm" id="upCheck">Check now</button><button class="btn sm violet" id="upApply" hidden>Update now</button></div></div>
+        <div id="upBox"></div></div>
+      <div class="panel s12"><div class="ph"><h2>Components</h2><span class="sub" id="hcAt"></span></div><div class="health" id="health"></div></div>
       <div class="panel s12"><div class="ph"><h2>Logs</h2><div class="act"><div class="seg" id="logLv"><button data-v="" class="on">All</button><button data-v="WARNING">Warnings</button><button data-v="ERROR">Errors</button></div></div></div>
-        <div class="scroll logs" id="logs" style="max-height:520px"></div></div>
+        <div class="logs" id="logs"></div><div id="logPager"></div></div>
     </div>
   </section>
   </main>

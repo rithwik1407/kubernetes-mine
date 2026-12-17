@@ -169,12 +169,6 @@ def index():
     return FileResponse(HERE / "static" / "app.html")
 
 
-@app.get("/classic")
-def classic():
-    """The previous console (every table and setting in full detail)."""
-    return FileResponse(HERE / "static" / "classic.html")
-
-
 @app.get("/scorer")
 def scorer_page():
     """The CSV scorer on its own (also embedded in the unified dashboard)."""

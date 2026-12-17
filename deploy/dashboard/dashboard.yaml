@@ -79,6 +79,20 @@ metadata: {name: ids-dashboard-operator, namespace: ids-deception}
 subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ids-dashboard-operator}
 ---
+# self-update (System page): read its own pod, restart its own Deployment to pull a new image
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: ids-dashboard-self, namespace: ids-system}
+rules:
+  - {apiGroups: [""], resources: ["pods"], verbs: ["get", "list"]}
+  - {apiGroups: ["apps"], resources: ["deployments"], resourceNames: ["ids-dashboard"], verbs: ["get", "patch"]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: ids-dashboard-self, namespace: ids-system}
+subjects: [{kind: ServiceAccount, name: ids-dashboard, namespace: ids-system}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ids-dashboard-self}
+---
 # kubectl apply of the lab manifests also applies their Namespace objects
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -117,6 +131,10 @@ spec:
             - {name: HOST, value: "127.0.0.1"}    # set 0.0.0.0 to reach it from other machines
             - {name: PORT, value: "8000"}
             - {name: STATE, value: /state}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
           securityContext:
             runAsUser: 0
             allowPrivilegeEscalation: false

@@ -100,7 +100,7 @@ def quarantine(ip: str, cfg: dict[str, Any] | None = None, core=None, redirect_t
         meta: dict[str, Any] = {"labels": {st["label"]: "true"}}
         if redirect_to:
             meta["annotations"] = {REDIRECT_ANNOTATION: redirect_to, ONLY_ANNOTATION: ",".join(only) if only else None}
-        core.patch_namespaced_pod(pod["pod"], pod["namespace"], {"metadata": meta})
+        core.patch_namespaced_pod(pod["pod"], pod["namespace"], {"metadata": meta}, _request_timeout=(5, 15))
     except Exception as e:  # noqa: BLE001
         return {"applied": False, "reason": f"Kubernetes refused the label change: {getattr(e, 'reason', e)}"}
     log.info("redirect: %s (%s/%s) quarantined, sent to %s", ip, pod["namespace"], pod["pod"], redirect_to)
@@ -120,7 +120,7 @@ def release(redirect: dict[str, Any] | None, cfg: dict[str, Any] | None = None, 
         core = core or _core(cfg)
         core.patch_namespaced_pod(redirect["pod"], redirect["namespace"],
                                   {"metadata": {"labels": {redirect.get("label", DEFAULT_LABEL): None},
-                                                "annotations": {REDIRECT_ANNOTATION: None, ONLY_ANNOTATION: None}}})
+                                                "annotations": {REDIRECT_ANNOTATION: None, ONLY_ANNOTATION: None}}}, _request_timeout=(5, 15))
     except Exception as e:  # noqa: BLE001
         if getattr(e, "status", None) == 404:
             return {"released": True, "reason": "pod no longer exists"}
@@ -149,7 +149,7 @@ def annotate(ip: str, cfg: dict[str, Any] | None = None, core=None, redirect_to:
             return {"applied": False, "reason": f"{ip} is not a running pod in {', '.join(st['namespaces'])}; "
                                                 "only lab pods are ever redirected"}
         core.patch_namespaced_pod(pod["pod"], pod["namespace"], {"metadata": {"annotations": {
-            REDIRECT_ANNOTATION: redirect_to, ONLY_ANNOTATION: ",".join(only) if only else None}}})
+            REDIRECT_ANNOTATION: redirect_to, ONLY_ANNOTATION: ",".join(only) if only else None}}}, _request_timeout=(5, 15))
     except Exception as e:  # noqa: BLE001
         return {"applied": False, "reason": f"Kubernetes refused the annotation: {getattr(e, 'reason', e)}"}
     pushed = push(ip, "/redirect", {"to": redirect_to, "only": only or []})

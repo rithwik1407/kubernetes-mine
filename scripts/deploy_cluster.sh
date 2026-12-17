@@ -20,12 +20,20 @@ fi
 echo "== Cluster"
 kubectl get nodes
 # the WSL dashboard and the pod would both want port 8000, cni0 capture and the apps' ports
-if pgrep -f "uvicorn app:app" >/dev/null; then
-    echo "Stopping the dashboard started from this shell (the cluster runs it from now on)"
-    pkill -f "uvicorn app:app" || true
-fi
-pkill -f "live.capture run" 2>/dev/null || true
-pkill -f "kubectl port-forward -n target-apps" 2>/dev/null || true
+# Only processes started from a shell: the dashboard pod's own processes are visible here too
+# (their cgroup is under kubepods) and must be left to Kubernetes.
+shell_pids() { for p in $(pgrep -f "$1"); do grep -q kubepods "/proc/$p/cgroup" 2>/dev/null || echo "$p"; done; }
+stop() {
+    local pids; pids=$(shell_pids "$1"); [ -n "$pids" ] || return 0
+    kill $pids 2>/dev/null || sudo kill $pids 2>/dev/null || true
+    sleep 1; pids=$(shell_pids "$1")
+    if [ -n "$pids" ]; then echo "WARNING: could not stop $1 (pid $pids)"; fi
+    return 0
+}
+if [ -n "$(shell_pids "uvicorn app:app")" ]; then echo "Stopping the dashboard started from a shell (the cluster runs it from now on)"; fi
+stop "uvicorn app:app"
+stop "live.capture run"
+stop "kubectl port-forward -n target-apps"
 
 echo "== Lab"
 if ! kubectl -n target-apps get deploy 2>/dev/null | grep -qE 'nodered|grafana|influxdb'; then

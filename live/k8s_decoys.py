@@ -86,23 +86,23 @@ class DecoyManager:
         dep, svc = self.render(profile, replicas, node)
         name = dep["metadata"]["name"]
         try:
-            self.apps.create_namespaced_deployment(self.ns, dep)
+            self.apps.create_namespaced_deployment(self.ns, dep, _request_timeout=(5, 15))
         except self._api_exc as e:
             if e.status == 409:
                 raise DecoyError(f"{name} already exists") from e
             raise DecoyError(f"deployment create failed: {e.reason}") from e
         try:
-            created = self.core.create_namespaced_service(self.ns, svc)
+            created = self.core.create_namespaced_service(self.ns, svc, _request_timeout=(5, 15))
         except self._api_exc as e:
             if e.status != 409:
                 self._delete(name)
                 raise DecoyError(f"service create failed: {e.reason}") from e
-            created = self.core.read_namespaced_service(name, self.ns)
+            created = self.core.read_namespaced_service(name, self.ns, _request_timeout=(5, 15))
         return {"name": name, "service_ip": created.spec.cluster_ip, "port": int(self.profiles[profile]["port"]), "node": node}
 
     def _owned(self, name: str) -> bool:
         try:
-            dep = self.apps.read_namespaced_deployment(name, self.ns)
+            dep = self.apps.read_namespaced_deployment(name, self.ns, _request_timeout=(5, 15))
         except self._api_exc as e:
             if e.status == 404:
                 return False
@@ -114,12 +114,12 @@ class DecoyManager:
             raise DecoyError(f"replicas must be 1..{self.max_replicas}")
         if not self._owned(name):
             raise DecoyError(f"{name} is not a managed decoy")
-        self.apps.patch_namespaced_deployment_scale(name, self.ns, {"spec": {"replicas": replicas}})
+        self.apps.patch_namespaced_deployment_scale(name, self.ns, {"spec": {"replicas": replicas}}, _request_timeout=(5, 15))
 
     def _delete(self, name: str) -> None:
         for fn in (self.apps.delete_namespaced_deployment, self.core.delete_namespaced_service):
             try:
-                fn(name, self.ns)
+                fn(name, self.ns, _request_timeout=(5, 15))
             except self._api_exc as e:
                 if e.status != 404:
                     raise
@@ -130,9 +130,9 @@ class DecoyManager:
             raise DecoyError(f"invalid decoy name {name!r}")
         if not self._owned(name):
             try:  # a leftover service without its deployment
-                svc = self.core.read_namespaced_service(name, self.ns)
+                svc = self.core.read_namespaced_service(name, self.ns, _request_timeout=(5, 15))
                 if (svc.metadata.labels or {}).get("app.kubernetes.io/managed-by") == MANAGED_BY:
-                    self.core.delete_namespaced_service(name, self.ns)
+                    self.core.delete_namespaced_service(name, self.ns, _request_timeout=(5, 15))
             except self._api_exc:
                 pass
             return False
@@ -140,11 +140,11 @@ class DecoyManager:
         return True
 
     def list_decoys(self) -> dict[str, dict[str, Any]]:
-        deps = self.apps.list_namespaced_deployment(self.ns, label_selector=SELECTOR).items
-        svcs = {s.metadata.name: s for s in self.core.list_namespaced_service(self.ns, label_selector=SELECTOR).items}
+        deps = self.apps.list_namespaced_deployment(self.ns, label_selector=SELECTOR, _request_timeout=(5, 15)).items
+        svcs = {s.metadata.name: s for s in self.core.list_namespaced_service(self.ns, label_selector=SELECTOR, _request_timeout=(5, 15)).items}
         try:
             eps = {e.metadata.name: sum(len(ss.addresses or []) for ss in (e.subsets or []))
-                   for e in self.core.list_namespaced_endpoints(self.ns, label_selector=SELECTOR).items}
+                   for e in self.core.list_namespaced_endpoints(self.ns, label_selector=SELECTOR, _request_timeout=(5, 15)).items}
         except self._api_exc:   # older RBAC without endpoints read: fall back to pod readiness only
             eps = None
         out = {}
@@ -168,7 +168,7 @@ class DecoyManager:
     def decoy_pods(self) -> list[dict[str, Any]]:
         """Every decoy pod as Kubernetes reports it right now (name, node, IP, phase, readiness)."""
         out = []
-        for p in self.core.list_namespaced_pod(self.ns, label_selector=SELECTOR).items:
+        for p in self.core.list_namespaced_pod(self.ns, label_selector=SELECTOR, _request_timeout=(5, 15)).items:
             conds = {c.type: c.status for c in (p.status.conditions or [])} if p.status else {}
             out.append({"pod": p.metadata.name, "namespace": self.ns, "decoy": (p.metadata.labels or {}).get("ids/decoy"),
                         "node": p.spec.node_name if p.spec else None, "ip": p.status.pod_ip if p.status else None,
@@ -179,13 +179,13 @@ class DecoyManager:
 
     def interaction_lines(self, name: str, since_seconds: int) -> list[tuple[str, dict[str, Any]]]:
         """(pod, parsed JSON line) for request log lines of a decoy's pods."""
-        pods = self.core.list_namespaced_pod(self.ns, label_selector=f"ids/decoy={name}").items
+        pods = self.core.list_namespaced_pod(self.ns, label_selector=f"ids/decoy={name}", _request_timeout=(5, 15)).items
         out = []
         for p in pods:
             if p.status.phase not in ("Running", "Succeeded", "Failed"):
                 continue
             try:
-                text = self.core.read_namespaced_pod_log(p.metadata.name, self.ns, since_seconds=since_seconds)
+                text = self.core.read_namespaced_pod_log(p.metadata.name, self.ns, since_seconds=since_seconds, _request_timeout=(5, 15))
             except self._api_exc as e:
                 log.warning("log read failed for %s: %s", p.metadata.name, e.reason)
                 continue
@@ -199,7 +199,7 @@ class DecoyManager:
         return out
 
     def recent_events(self, namespace: str, limit: int = 20) -> list[dict[str, Any]]:
-        evs = self.core.list_namespaced_event(namespace).items
+        evs = self.core.list_namespaced_event(namespace, _request_timeout=(5, 15)).items
         evs.sort(key=lambda e: (e.last_timestamp or e.event_time or e.metadata.creation_timestamp), reverse=True)
         return [{"namespace": namespace, "type": e.type, "reason": e.reason, "object": f"{e.involved_object.kind}/{e.involved_object.name}",
                  "message": (e.message or "")[:300],
