@@ -75,8 +75,11 @@ async def record_requests(request: Request, call_next):
 # Live pipeline, traffic lab, deception and cluster endpoints. Optional: if the
 # live package or its deps are unavailable, the CSV scorer still runs.
 try:
-    from live_api import router as live_router
+    from live_api import router as live_router, controller as _controller, CFG as _LIVE_CFG
+    import stream_api
     app.include_router(live_router)
+    stream_api.init(_LIVE_CFG, _controller)
+    app.include_router(stream_api.router)
     LIVE_ENABLED = True
 except Exception as _live_err:  # noqa: BLE001
     LIVE_ENABLED = False
@@ -164,6 +167,12 @@ def model_cm_png(model: str, name: str):
 def index():
     """The unified dashboard: sidebar with live monitoring, traffic generator, deception, cluster, CSV scorer."""
     return FileResponse(HERE / "static" / "app.html")
+
+
+@app.get("/classic")
+def classic():
+    """The previous console (every table and setting in full detail)."""
+    return FileResponse(HERE / "static" / "classic.html")
 
 
 @app.get("/scorer")
