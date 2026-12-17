@@ -63,7 +63,7 @@ def _api_message(e) -> str:
     try:
         return str(json.loads(e.body).get("message"))[:400]
     except Exception:  # noqa: BLE001
-        return (getattr(e, "reason", None) or str(e))[:200]
+        return str(getattr(e, "reason", None) or e)[:200]   # urllib3 errors carry an exception as .reason
 
 
 def slugify(mode: str) -> str:
@@ -521,7 +521,8 @@ def summarize_log(text: str) -> dict[str, Any]:
             benign["failed" if rec.get("error") else "answered"] += 1
             benign["while_redirected"] += 1 if rec.get("redirected") and not rec.get("error") else 0
             continue
-        if a in ("start", "done", "interrupted", "slow_established", "budget_exhausted", "run_complete", "redirected"):
+        if a in ("start", "done", "interrupted", "slow_established", "budget_exhausted", "run_complete", "redirected",
+                 "control_unavailable"):
             continue
         if rec.get("error"):
             err += 1

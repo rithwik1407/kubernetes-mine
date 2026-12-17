@@ -16,7 +16,7 @@ a boundary is therefore scored with its history instead of as a short fragment.
 from __future__ import annotations
 
 import struct
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -91,10 +91,11 @@ def context_files(pcap: Path, context_s: float) -> list[Path]:
 
 
 def keep_active_flows(df: pd.DataFrame, window_start_epoch: float | None) -> tuple[pd.DataFrame, int]:
-    """Keep flows whose last packet is at or after the window start (CICFlowMeter writes local time)."""
+    """Keep flows whose last packet is at or after the window start (CICFlowMeter runs with
+    -Duser.timezone=UTC, so its timestamps are naive UTC)."""
     if window_start_epoch is None or TIMESTAMP not in df.columns or df.empty:
         return df, 0
-    start = pd.Timestamp(datetime.fromtimestamp(window_start_epoch))
+    start = pd.Timestamp(datetime.fromtimestamp(window_start_epoch, timezone.utc).replace(tzinfo=None))
     begin = parse_timestamps(df[TIMESTAMP])
     dur = pd.to_numeric(df.get("Flow Duration"), errors="coerce").fillna(0)
     end = begin + pd.to_timedelta(dur, unit="us")

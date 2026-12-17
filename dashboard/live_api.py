@@ -736,12 +736,26 @@ def _autostart_loop() -> None:
         _time.sleep(30)
 
 
+def _restart_stale_capture() -> None:
+    """A capture service left running by an earlier dashboard keeps executing the code it was
+    started with: after a git pull it would still score windows with the old pipeline. Stop it;
+    the next run (or Start capture) starts a fresh one with the current code."""
+    from live import capture as cap
+    try:
+        if cap.read_state(CFG).get("running"):
+            cap.stop(CFG, timeout=30)
+            log.info("stopped a capture service left running by an earlier dashboard (it ran older code)")
+    except Exception:  # noqa: BLE001
+        log.warning("could not stop the earlier capture service", exc_info=True)
+
+
 @router.on_event("startup")
 def _autostart_targets() -> None:
     # the hook can be registered on both the router and the app: start the loop only once
     if _STATE.get("targets_autostart"):
         return
     _STATE["targets_autostart"] = True
+    _restart_stale_capture()
     if (CFG.get("target_apps") or {}).get("start_on_launch"):
         threading.Thread(target=_autostart_loop, name="targets-autostart", daemon=True).start()
 

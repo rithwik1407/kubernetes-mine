@@ -439,7 +439,20 @@ class MapeKController:
                 # two steps: annotations first, quarantine label once the generator has confirmed
                 if rd.get("phase") != "annotated" or rd.get("to") != to:
                     step = self.redirector.annotate(e["src_ip"], self.cfg, redirect_to=to, only=only or None)
-                    if step.get("annotated"):
+                    if step.get("annotated") and step.get("pushed"):
+                        # the generator took the redirect over its control port: done in this cycle
+                        rd = {"pending": True, "phase": "annotated", "annotated_at": iso(now_utc()), "to": to,
+                              "pod": step["pod"], "namespace": step["namespace"]}
+                        note = "; the generator confirmed the redirect at once (push)"
+                        new = {"applied": True, "quarantined": False, "to": to, "pod": rd["pod"],
+                               "namespace": rd["namespace"], "pushed": True,
+                               "reason": f"attack connections of {rd['namespace']}/{rd['pod']} go to {to}; "
+                                         "its benign requests keep reaching the real target (no quarantine label)"}
+                        if str(self.cfg["deception"].get("redirect", {}).get("quarantine", "on_timeout")) == "always":
+                            new = self.redirector.quarantine(e["src_ip"], self.cfg, redirect_to=to, only=only or None)
+                        new["annotated_at"] = rd["annotated_at"]
+                        new["acknowledged"] = True
+                    elif step.get("annotated"):
                         db.update_row(c, "engagements", e["id"], redirect=json.dumps({
                             "pending": True, "phase": "annotated", "annotated_at": iso(now_utc()), "to": to,
                             "decoy": d["name"], "decoy_node": d.get("node"), "only": only,
@@ -447,7 +460,8 @@ class MapeKController:
                             "reason": f"redirect to {to} sent to pod {step['namespace']}/{step['pod']}; "
                                       "waiting for its generator to confirm before quarantining it"}))
                         continue
-                    new = {"applied": False, "reason": step.get("reason", "annotation failed")}
+                    else:
+                        new = {"applied": False, "reason": step.get("reason", "annotation failed")}
                 else:
                     waited = (now_utc() - parse(rd["annotated_at"])).total_seconds()
                     limit = float(self.cfg["deception"].get("redirect", {}).get("ack_timeout_seconds", 20))
@@ -478,6 +492,7 @@ class MapeKController:
             new["decoy_node"] = d.get("node")
             new["at"] = iso(now_utc())
             new["only"] = only
+            new["src_ip"] = e["src_ip"]
             db.update_row(c, "engagements", e["id"], redirect=json.dumps(new))
             self._record(c, cycle_id, trigger="engagement", src_ip=e["src_ip"], attack_class=e["attack_class"],
                          action="redirect", decoy_profile=d["profile"], decoy_name=d["name"],

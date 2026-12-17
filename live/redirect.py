@@ -40,6 +40,25 @@ class RedirectError(RuntimeError):
     pass
 
 
+CONTROL_PORT = 9099
+
+
+def push(ip: str, path: str, body: dict[str, Any] | None = None, timeout: float = 2.0) -> bool:
+    """POST to the generator's control port in the source pod (see traffic_generator.py).
+    The node can always reach its own pods, NetworkPolicy or not. False when the pod has no
+    control port (older generator script) or does not answer: the annotation still applies."""
+    import json
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # never via an HTTP proxy
+    req = urllib.request.Request(f"http://{ip}:{CONTROL_PORT}{path}", data=json.dumps(body or {}).encode(),
+                                 method="POST", headers={"Content-Type": "application/json"})
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return bool(json.loads(r.read() or b"{}").get("ok"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _core(cfg: dict[str, Any]):
     from kubernetes import client
     from live.kube import api_client
@@ -95,6 +114,8 @@ def release(redirect: dict[str, Any] | None, cfg: dict[str, Any] | None = None, 
     cfg = cfg or load_config()
     if not redirect or not redirect.get("applied"):
         return {"released": False, "reason": "nothing was redirected"}
+    if redirect.get("src_ip"):
+        push(redirect["src_ip"], "/release")
     try:
         core = core or _core(cfg)
         core.patch_namespaced_pod(redirect["pod"], redirect["namespace"],
@@ -131,9 +152,10 @@ def annotate(ip: str, cfg: dict[str, Any] | None = None, core=None, redirect_to:
             REDIRECT_ANNOTATION: redirect_to, ONLY_ANNOTATION: ",".join(only) if only else None}}})
     except Exception as e:  # noqa: BLE001
         return {"applied": False, "reason": f"Kubernetes refused the annotation: {getattr(e, 'reason', e)}"}
-    log.info("redirect: %s (%s/%s) told to use %s, waiting for the generator to confirm", ip, pod["namespace"],
-             pod["pod"], redirect_to)
-    return {"annotated": True, **pod, "to": redirect_to}
+    pushed = push(ip, "/redirect", {"to": redirect_to, "only": only or []})
+    log.info("redirect: %s (%s/%s) told to use %s (%s)", ip, pod["namespace"], pod["pod"], redirect_to,
+             "confirmed by the generator at once" if pushed else "waiting for the generator to read its annotation")
+    return {"annotated": True, "pushed": pushed, **pod, "to": redirect_to}
 
 
 def acknowledged(pod: str, namespace: str, to: str, since_seconds: int, cfg: dict[str, Any] | None = None,

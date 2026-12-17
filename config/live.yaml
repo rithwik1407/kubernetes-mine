@@ -156,7 +156,9 @@ deception:
   kubeconfig: config/ids-controller.kubeconfig
   template: deploy/deception/decoy-template.yaml
   enabled_on_start: false
-  loop_interval_seconds: 5
+  # 2 s: a detection is assessed, its decoy deployed and the attacker redirected within
+  # seconds, while the traffic-lab run that caused it is still going
+  loop_interval_seconds: 2
   max_active_decoys: 6
   # Decoys per engagement: the redirect only uses the first (preferred) profile of the
   # class's attack_policy, so one is enough. Raise it to also deploy the next profiles.

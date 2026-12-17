@@ -279,17 +279,27 @@ def _watch(run_id: str, cfg: dict[str, Any], poll_s: float = 3.0) -> None:
     drain = float(cfg["traffic_lab"].get("auto_stop_drain_seconds", 15))
     max_window = max(cfg["capture"]["window"].get("sizes", [10]))
     last_snap = 0.0
+    failing_since: float | None = None
     try:
         while True:
             with db.connect(db.db_path(cfg)) as conn:
                 run = next((r for r in _runs(conn) if r["id"] == run_id), None)
             if run is None or not run.get("auto_stop", {}).get("enabled"):
                 return
-            _remember_pod_ips(run, cfg)
-            states = _job_states(run, cfg)
-            if time.monotonic() - last_snap >= 10:
-                _snapshot_logs(run, states, cfg)
-                last_snap = time.monotonic()
+            try:
+                _remember_pod_ips(run, cfg)
+                states = _job_states(run, cfg)
+                if time.monotonic() - last_snap >= 10:
+                    _snapshot_logs(run, states, cfg)
+                    last_snap = time.monotonic()
+                failing_since = None
+            except Exception as e:  # noqa: BLE001 - a cluster blip must not end the watch
+                failing_since = failing_since or time.monotonic()
+                if time.monotonic() - failing_since > 180:
+                    raise
+                log.warning("auto-stop watcher for %s: cluster unreachable (%s), retrying", run_id, str(e)[:120])
+                time.sleep(poll_s)
+                continue
             if states and all(s.get("state") in FINISHED for s in states.values()):
                 break
             time.sleep(poll_s)

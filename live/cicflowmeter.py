@@ -69,7 +69,10 @@ def java_command(cfg: dict[str, Any], in_dir: Path, out_dir: Path) -> list[str]:
         if not p.exists():
             raise ConversionError(f"CICFlowMeter component missing: {p}")
     return [
-        c["java"], f"-Djava.library.path={jnetpcap_dir}",
+        # UTC timestamps: the rest of the pipeline (window context, replay, deception
+        # evidence) reads the flow start time as UTC. With the JVM's local zone (WSL in
+        # India: UTC+05:30) every flow after the first window looked 5.5 h old and was dropped.
+        c["java"], "-Duser.timezone=UTC", f"-Djava.library.path={jnetpcap_dir}",
         "-cp", ":".join(str(p) for p in classpath),
         "cic.cs.unb.ca.ifm.CICFlowMeter", f"{in_dir}/", f"{out_dir}/",
     ]

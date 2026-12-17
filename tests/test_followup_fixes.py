@@ -84,7 +84,8 @@ def test_context_files_and_concat(tmp_path):
 
 
 def test_keep_only_flows_active_in_current_window():
-    start = datetime(2026, 1, 1, 12, 0, 10).timestamp()
+    # CICFlowMeter runs with -Duser.timezone=UTC: its timestamps are naive UTC
+    start = datetime(2026, 1, 1, 12, 0, 10, tzinfo=timezone.utc).timestamp()
     df = pd.DataFrame({"Timestamp": ["2026-01-01 12:00:01", "2026-01-01 12:00:02", "2026-01-01 12:00:11"],
                        "Flow Duration": [2_000_000, 9_500_000, 100]})   # ends 12:00:03, 12:00:11.5, 12:00:11
     kept, dropped = flowcontext.keep_active_flows(df, start)

@@ -81,7 +81,7 @@ BENIGN_SRC_PORT_HI = int(os.environ.get("BENIGN_SRC_PORT_HI", "20999"))
 BENIGN_PATHS = {1880: "/", 3000: "/api/health", 8086: "/health"}
 _BENIGN = {"ok": 0, "errors": 0, "to_decoy": 0}
 _NOT_COUNTED = {"start", "done", "interrupted", "slow_established", "budget_exhausted", "fatal", "redirected", "benign_mix",
-                "run_complete"}
+                "run_complete", "control_unavailable"}
 # Deception redirect. The pod's own annotations are mounted here through the downward
 # API (Kubernetes refreshes the file within seconds of a change). When the deception
 # controller has engaged this pod, it sets ids-deception/redirect-to=<decoy host:port>
@@ -144,8 +144,65 @@ def out_of_time() -> bool:
     return True
 
 
+# Push channel: the deception controller (on the node) POSTs the redirect straight to this
+# port, so the generator follows it within a second. The downward-API file below is the
+# fallback; kubelet refreshes it only on its sync period (up to a minute or more), which left
+# the attacker hitting the real target long after deception had engaged it.
+CONTROL_PORT = int(os.environ.get("CONTROL_PORT", "9099") or 0)
+_PUSHED: dict = {"set": False, "to": None, "only": frozenset()}
+
+
+def _apply_redirect(to, only, how: str) -> None:
+    if to != _REDIRECT["to"] or only != _REDIRECT["only"]:
+        emit(action="redirected", to=f"{to[0]}:{to[1]}" if to else None, only=sorted(only) or None, via=how,
+             note=("deception redirect: new connections" + (" to the attacked pod" if only else "")
+                   + " go to the decoy") if to else "redirect removed")
+        _REDIRECT["to"], _REDIRECT["only"] = to, only
+
+
+def control_server() -> None:
+    """POST /redirect {"to": "host:port", "only": [hosts]} or POST /release. Only the node
+    can reach it (the lab NetworkPolicy has no ingress rule; node traffic is always allowed)."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):  # stdout is the JSON ground-truth log: keep it clean
+            pass
+
+        def do_POST(self):
+            try:
+                n = min(int(self.headers.get("Content-Length") or 0), 65536)
+                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                if self.path == "/redirect" and body.get("to"):
+                    to = host_port(str(body["to"]), 80)
+                    only = frozenset(str(h) for h in (body.get("only") or []) if h)
+                elif self.path == "/release":
+                    to, only = None, frozenset()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                _PUSHED.update(set=True, to=to, only=only)
+                _apply_redirect(to, only, "push")
+                out = json.dumps({"ok": True, "to": f"{to[0]}:{to[1]}" if to else None}).encode()
+                self.send_response(200)
+            except Exception as e:  # noqa: BLE001
+                out = json.dumps({"ok": False, "error": type(e).__name__}).encode()
+                self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+    try:
+        ThreadingHTTPServer(("0.0.0.0", CONTROL_PORT), Handler).serve_forever()
+    except OSError as e:
+        emit(action="control_unavailable", note=f"push channel off ({type(e).__name__}); using the annotation file")
+
+
 def redirect_target() -> tuple[str, int] | None:
     """The decoy this pod was redirected to, or None (file re-read at most once a second)."""
+    if _PUSHED["set"]:
+        return _REDIRECT["to"]
     if not REDIRECT_FILE or time.monotonic() - _REDIRECT["checked"] < 1.0:
         return _REDIRECT["to"]
     _REDIRECT["checked"] = time.monotonic()
@@ -160,12 +217,9 @@ def redirect_target() -> tuple[str, int] | None:
                     only = frozenset(h.strip() for h in val.strip('"').split(",") if h.strip())
     except (OSError, ValueError):
         to, only = None, frozenset()
-    if to != _REDIRECT["to"] or only != _REDIRECT["only"]:
-        emit(action="redirected", to=f"{to[0]}:{to[1]}" if to else None, only=sorted(only) or None,
-             note=("deception redirect: new connections" + (" to the attacked pod" if only else "")
-                   + " go to the decoy") if to else "redirect removed")
-        _REDIRECT["to"], _REDIRECT["only"] = to, only
-    return to
+    if not _PUSHED["set"]:
+        _apply_redirect(to, only, "annotation")
+    return _REDIRECT["to"]
 
 
 def _redirected(host: str) -> bool:
@@ -451,6 +505,8 @@ def main() -> None:
     if runner is None:
         sys.exit(f"unknown MODE {MODE!r}; one of {sorted(RUNNERS)}")
     stop = threading.Event()
+    if CONTROL_PORT and MODE != "benign":
+        threading.Thread(target=control_server, daemon=True).start()
     if BENIGN_MIX_S > 0 and MODE in ("port_scan", "slow_dos", "brute_force", "web_attack"):
         threading.Thread(target=benign_mix, args=(stop,), daemon=True).start()
     try:
