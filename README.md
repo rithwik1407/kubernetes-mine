@@ -10,15 +10,31 @@ the attack traffic to test detection.
 
 Full audit results: **[docs/verification-report.md](docs/verification-report.md)**.
 
-## Two ways to use it
+## The dashboard
 
-One dark SOC dashboard (`/`) with a left sidebar: **Overview**, **Live Traffic**,
-**Threat Detection**, **Adaptive Window**, **Traffic Lab** (one-click *Generate &
-capture*, verified from the generator log), **Deception**, **Kubernetes**, **ML Model**,
-**System** (health, resources, logs, API requests) and the **CSV scorer**. Every value
-comes from the API, and missing pieces are shown as unavailable, not faked. The live parts
-need a K3s cluster and CICFlowMeter and should be run in WSL2/Linux; the CSV scorer
-needs nothing but Python.
+`http://localhost:8000` updates live over one server stream (no refresh needed):
+
+- **Overview**: an animated cluster map (traffic sources → lab apps → decoys, with packets
+  flowing at the live rate), threat level, traffic chart, events, attack mix.
+- **Attack lab**: pick attacks, targets and how many minutes to run; a countdown follows the
+  run, with the detection rate per job and when each attacker was diverted to a decoy.
+- **Detections**, **Deception** (engagements with replay), **Window**, **Cluster** (open each
+  app), **Model**, **System**. The previous detailed console is at `/classic`.
+
+## Run it
+
+**Inside the cluster (recommended).** The dashboard runs as a pod; its image is built by
+GitHub Actions, so the machine needs only K3s (no Docker, no Python setup):
+
+```bash
+bash scripts/deploy_cluster.sh        # deploy or update; then open http://localhost:8000
+kubectl -n ids-system logs deploy/ids-dashboard -f
+```
+
+See [docs/deploy-in-cluster.md](docs/deploy-in-cluster.md).
+
+**From WSL (development).** `bash scripts/setup_lab.sh` once, then
+`bash scripts/run_dashboard.sh`. Details in [docs/live-system.md](docs/live-system.md).
 
 ## Layout
 
@@ -29,7 +45,8 @@ models/
   cic-ids2017-lab/       + verified lab benign traffic (used by the live pipeline)
 dashboard/
   app.py                 FastAPI app: CSV scorer + live endpoints (live_api.py)
-  static/app.html        unified dashboard (left sidebar)
+  static/app.html, app.js  live dashboard (static/classic.html: previous console)
+  stream_api.py          /api/stream (live snapshot) and /api/live/topology
   static/index.html      CSV scorer page (embedded in the dashboard)
 live/                    live pipeline: capture, CICFlowMeter, scoring, flow bursts,
                          MAPE-K deception controller, traffic-lab launcher

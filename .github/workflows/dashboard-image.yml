@@ -40,3 +40,15 @@ jobs:
             org.opencontainers.image.description=K3s intrusion detection and deception dashboard
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Smoke test the image
+        run: |
+          img=${{ steps.name.outputs.image }}:sha-${{ github.sha }}
+          docker run --rm --entrypoint sh "$img" -c 'java -version 2>&1 | head -1; tcpdump --version | head -1; kubectl version --client | head -1;
+            python -c "from live.cicflowmeter import support; s=support(); print(s); assert s[\"supported\"] or \"cni0\" in str(s)"'
+          docker run -d --name dash --network host -e STATE=/tmp/state "$img"
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:8000/api/features >/dev/null && break; sleep 2; done
+          curl -sf http://127.0.0.1:8000/ | grep -q "K3s Threat Console"
+          curl -sf http://127.0.0.1:8000/api/model | python3 -c "import json,sys; d=json.load(sys.stdin); print('model', d['name'], d['n_features'])"
+          timeout 5 curl -sN http://127.0.0.1:8000/api/stream | head -c 300 || true
+          docker logs dash | tail -20
+          docker rm -f dash
