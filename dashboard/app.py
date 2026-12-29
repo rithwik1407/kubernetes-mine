@@ -100,6 +100,12 @@ except Exception as _live_err:  # noqa: BLE001
 app.middleware("http")(auth.guard)     # registered last = runs first: nothing passes without a login
 
 
+@app.get("/healthz")
+def healthz():
+    """Liveness for Kubernetes probes: needs no login and reveals nothing."""
+    return {"ok": True}
+
+
 @app.get("/api/features")
 def features():
     """Which parts of the dashboard are available in this deployment."""

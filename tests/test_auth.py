@@ -22,6 +22,10 @@ def make_app():
     def change():
         return {"changed": True}
 
+    @app.get("/healthz")
+    def hz():
+        return {"ok": True}
+
     @app.get("/")
     def home():
         return {"page": "home"}
@@ -86,3 +90,7 @@ def test_password_change_ends_sessions(client, monkeypatch):
     assert client.get("/api/data").status_code == 200
     monkeypatch.setenv("DASHBOARD_PASSWORD", "new-admin-pass")
     assert client.get("/api/data").status_code == 401
+
+
+def test_health_probe_needs_no_login(client):
+    assert client.get("/healthz").status_code == 200       # Kubernetes probes have no session

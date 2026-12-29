@@ -27,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 COOKIE = "ids_session"
 SESSION_S = 12 * 3600
 # Paths that work without a session: the login page and what it needs.
-OPEN = ("/login", "/api/auth/login", "/api/auth/me", "/static/fonts/", "/static/login.html")
+OPEN = ("/healthz", "/login", "/api/auth/login", "/api/auth/me", "/static/fonts/", "/static/login.html")
 router = APIRouter()
 _FAILS: dict[str, list[float]] = {}
 

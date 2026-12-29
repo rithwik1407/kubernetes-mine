@@ -14,7 +14,12 @@ restart() {
     kubectl apply -k deploy/dashboard >/dev/null
     kubectl -n "$NS" rollout restart deploy/ids-dashboard >/dev/null
     echo "Restarting the dashboard..."
-    kubectl -n "$NS" rollout status deploy/ids-dashboard --timeout=300s >/dev/null
+    if ! kubectl -n "$NS" rollout status deploy/ids-dashboard --timeout=420s >/dev/null; then
+        echo "The dashboard did not become ready. What Kubernetes says:"
+        kubectl -n "$NS" get pods
+        kubectl -n "$NS" describe pod -l app=ids-dashboard | tail -n 8
+        exit 1
+    fi
 }
 
 if ! kubectl -n "$NS" get deploy ids-dashboard >/dev/null 2>&1; then
