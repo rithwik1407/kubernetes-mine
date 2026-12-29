@@ -317,6 +317,12 @@ details.adv summary { cursor: pointer; color: var(--text-2); font-size: 13px; fo
 .logs .l .m { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); max-height: 4.65em; overflow: hidden; }
 .lv-WARNING { color: var(--caution); } .lv-ERROR, .lv-CRITICAL { color: var(--attack); } .lv-INFO { color: var(--calm); }
 
+/* ---------- read-only viewer (public link) ---------- */
+body.viewer #launchBtn, body.viewer #rtBtn, body.viewer #tgStart, body.viewer #upApply, body.viewer #upAutoWrap,
+body.viewer .launchbar .switch, body.viewer details.adv { display: none !important; }
+body.viewer #armSw, body.viewer #sevSel, body.viewer #upAuto { pointer-events: none; opacity: .55; }
+body.viewer .launchbar::before { content: "Read-only access: an admin launches the attacks"; color: var(--muted); font-size: 13px; }
+
 /* ---------- pager ---------- */
 .pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; font-size: 12.5px; flex-wrap: wrap; }
 .pgs { display: flex; gap: 4px; align-items: center; }

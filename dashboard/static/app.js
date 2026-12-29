@@ -38,12 +38,14 @@ const clock = ts => ts ? new Date(ts).toLocaleTimeString([], { hour: "2-digit", 
 const secs = (a, b) => a && b ? (new Date(b) - new Date(a)) / 1000 : null;
 const mmss = s => { s = Math.max(0, Math.round(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 
+const AUTH = { on: false, role: "admin" };
 async function api(path, opts = {}) {
   const init = { method: opts.method || "GET", headers: {} };
   if (opts.body !== undefined) { init.body = JSON.stringify(opts.body); init.headers["Content-Type"] = "application/json"; }
   const r = await fetch(API + path, init);
   const text = await r.text();
   let data = null; try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (r.status === 401 && AUTH.on) { location.replace("/login"); throw new Error("login required"); }
   if (!r.ok) {
     let d = data && data.detail; if (Array.isArray(d)) d = d.map(x => x.msg).join("; ");
     throw new Error(d || `${r.status} ${r.statusText}`);
@@ -957,6 +959,19 @@ pages.system = {
 };
 
 // ---------------------------------------------------------------- boot
+// login (only when the dashboard has a password, e.g. on a public link)
+fetch(API + "/api/auth/me").then(r => r.json()).then(me => {
+  AUTH.on = me.auth; AUTH.role = me.role || "viewer";
+  if (me.auth && !me.role) { location.replace("/login"); return; }
+  if (!me.auth) return;
+  const chips = $(".top .chips");
+  if (AUTH.role === "viewer") {
+    document.body.classList.add("viewer");
+    chips.insertAdjacentHTML("afterbegin", `<span class="chip" title="Read-only access: you can watch everything but not change anything"><i style="background:var(--calm)"></i><span>Viewer</span></span>`);
+  }
+  chips.insertAdjacentHTML("beforeend", `<button class="btn sm ghost" id="logout">Sign out</button>`);
+  $("#logout").addEventListener("click", async () => { await fetch(API + "/api/auth/logout", { method: "POST" }); location.replace("/login"); });
+}).catch(() => { });
 api("/api/targets/access").then(d => (d.apps || []).forEach(a => { if (a.url) APP_URLS[a.key] = a.url; })).catch(() => { });
 connect();
 show((location.hash || "#overview").slice(1));

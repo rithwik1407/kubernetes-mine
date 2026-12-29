@@ -31,6 +31,7 @@ bash scripts/deploy_cluster.sh        # once; then open http://localhost:8000 (i
 kubectl -n ids-system logs deploy/ids-dashboard -f
 ```
 
+To share it on the internet with a password: `bash scripts/public_link.sh`.
 See [docs/deploy-in-cluster.md](docs/deploy-in-cluster.md).
 
 **From WSL (development).** `bash scripts/setup_lab.sh` once, then

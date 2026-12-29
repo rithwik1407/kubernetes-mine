@@ -50,6 +50,10 @@ MAX_UPLOAD_BYTES = 200 * 2**20
 REQUEST_LOG: collections.deque = collections.deque(maxlen=1000)   # shown on the System page
 
 
+import auth  # noqa: E402  (password login when DASHBOARD_PASSWORD is set)
+app.include_router(auth.router)
+
+
 @app.middleware("http")
 async def record_requests(request: Request, call_next):
     """Keep the last 1000 API calls (method, path, status, latency) and log failures."""
@@ -91,6 +95,9 @@ except Exception as _live_err:  # noqa: BLE001
     traceback.print_exc()
     _LIVE_IMPORT_ERROR = str(_live_err)
     log.error("live features disabled: %s", _live_err)
+
+
+app.middleware("http")(auth.guard)     # registered last = runs first: nothing passes without a login
 
 
 @app.get("/api/features")

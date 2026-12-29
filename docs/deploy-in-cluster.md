@@ -59,3 +59,24 @@ bash scripts/deploy_cluster.sh --remove            # stop it (lab and data stay)
 
 To go back to the WSL way, run `bash scripts/deploy_cluster.sh --remove`, then
 `bash scripts/run_dashboard.sh`.
+
+## Public link (internet)
+
+```bash
+bash scripts/public_link.sh
+```
+
+The first time, it asks for an **admin password** (full control) and an optional **viewer
+password** (read only, for reviewers). These are stored in the Secret
+`ids-system/ids-dashboard-auth`, never in the code. It then opens a Cloudflare tunnel and
+prints a public `https://….trycloudflare.com` address.
+
+- The link works while that terminal, WSL and K3s are running, and it changes each time.
+  Press Ctrl+C to take the dashboard offline.
+- With a password set, http://localhost:8000 asks for it too. Viewers can see every page but
+  get "read-only access" for anything that changes the lab.
+- `bash scripts/public_link.sh --password` changes the passwords.
+  `bash scripts/public_link.sh --off` removes them; only do that when no tunnel is running.
+- For a link that never changes and stays up when the laptop is off, run the same setup on a
+  cloud server (x86, 2 vCPU, 4 GB RAM, Ubuntu 24.04), or use a named Cloudflare tunnel with
+  your own domain.
