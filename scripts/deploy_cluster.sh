@@ -51,6 +51,18 @@ apply_fresh() {
     kubectl apply "$@"
 }
 
+# Another program (an old backend, on Windows too when WSL shares its ports) on port 8000 keeps
+# the dashboard pod from starting: its health check reaches that program and gets 404.
+if ! kubectl -n ids-system get pods -l app=ids-dashboard 2>/dev/null | grep -q Running; then
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8000/healthz || true)
+    if [ -n "$code" ] && [ "$code" != "000" ] && [ "$code" != "200" ]; then
+        echo "ERROR: another program is already using port 8000 (it answered $code), so the dashboard can't start."
+        echo "Stop it first. On Windows (PowerShell): netstat -ano | findstr :8000   then   Stop-Process -Id <PID> -Force"
+        echo "In Ubuntu: sudo ss -ltnp | grep :8000   then   kill <pid>"
+        exit 1
+    fi
+fi
+
 echo "== Lab"
 if ! kubectl -n target-apps get deploy 2>/dev/null | grep -qE 'nodered|grafana|influxdb'; then
     kubectl apply -f deploy/target-apps/
@@ -67,6 +79,9 @@ if ! kubectl -n ids-system rollout status deploy/ids-dashboard --timeout=420s; t
     echo
     kubectl -n ids-system get pods -o wide
     kubectl -n ids-system describe pod -l app=ids-dashboard | tail -n 15
+    echo; kubectl -n ids-system logs deploy/ids-dashboard --tail=15 2>/dev/null || true
+    echo
+    echo "If the event says 'probe failed ... 404': another program uses port 8000. Stop it and run this again."
     echo
     echo "If the event says 'unauthorized' or 'denied' when pulling ghcr.io/...: make the package public once"
     echo "(github.com -> your profile -> Packages -> kubernetes-mine-dashboard -> Package settings -> Change visibility -> Public)"
