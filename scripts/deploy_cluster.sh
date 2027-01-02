@@ -35,17 +35,33 @@ stop "uvicorn app:app"
 stop "live.capture run"
 stop "kubectl port-forward -n target-apps"
 
+# kubectl apply, but when an older copy of the lab has a resource whose fixed fields changed
+# ("field is immutable", e.g. a Deployment selector), delete that resource and apply again.
+apply_fresh() {
+    local out
+    if out=$(kubectl apply "$@" 2>&1); then echo "$out"; return 0; fi
+    echo "$out" | grep -v ' is invalid' | grep -v 'field is immutable' || true
+    if ! echo "$out" | grep -q 'field is immutable'; then echo "$out" >&2; return 1; fi
+    echo "$out" | grep -oE 'The [A-Za-z]+ "[^"]+" is invalid' | while read -r _ kind name _; do
+        name=${name//\"/}
+        ns=$(kubectl get "$kind" -A --field-selector "metadata.name=$name" -o jsonpath='{.items[0].metadata.namespace}' 2>/dev/null || true)
+        echo "Replacing old $kind $name${ns:+ in $ns} (it came from an older version of the lab)"
+        kubectl delete "$kind" "$name" ${ns:+-n "$ns"} --ignore-not-found --wait=true
+    done
+    kubectl apply "$@"
+}
+
 echo "== Lab"
 if ! kubectl -n target-apps get deploy 2>/dev/null | grep -qE 'nodered|grafana|influxdb'; then
     kubectl apply -f deploy/target-apps/
 fi
-kubectl apply -f deploy/namespaces/
-kubectl apply -k deploy/traffic-lab
-kubectl apply -k deploy/deception
-kubectl apply -f deploy/rbac/ids-controller.yaml
+apply_fresh -f deploy/namespaces/
+apply_fresh -k deploy/traffic-lab
+apply_fresh -k deploy/deception
+apply_fresh -f deploy/rbac/ids-controller.yaml
 
 echo "== Dashboard"
-kubectl apply -k deploy/dashboard
+apply_fresh -k deploy/dashboard
 kubectl -n ids-system rollout restart deploy/ids-dashboard >/dev/null   # pull the newest image
 if ! kubectl -n ids-system rollout status deploy/ids-dashboard --timeout=420s; then
     echo
